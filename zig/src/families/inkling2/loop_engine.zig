@@ -28,7 +28,7 @@ pub const window_rows: usize = 16;
 pub const round_rows: usize = 128;
 
 pub fn loopOptOn() bool {
-    return env.read(bool, "TF_INKLING2_LOOP_OPT", true) catch true;
+    return true;
 }
 
 pub fn decodeGraphOn() bool {
@@ -36,21 +36,19 @@ pub fn decodeGraphOn() bool {
 }
 
 pub fn p3OptOn() bool {
-    return env.read(bool, "TF_INKLING2_P3_OPT", true) catch true;
+    return true;
 }
 
 pub fn p4OptOn() bool {
-    return env.read(bool, "TF_INKLING2_P4_OPT", true) catch true;
+    return true;
 }
 
 pub fn longctxOptOn() bool {
-    return env.read(bool, "TF_INKLING2_LONGCTX_OPT", true) catch true;
+    return true;
 }
 
 pub fn p5OptOn() bool {
-    const raw = std.c.getenv("INK2_P5_OPT") orelse return true;
-    const s = std.mem.span(raw);
-    return !std.mem.eql(u8, s, "0") and !std.ascii.eqlIgnoreCase(s, "false") and !std.ascii.eqlIgnoreCase(s, "off");
+    return true;
 }
 
 /// Coarse power-of-two bucket for global chunk stride so decode CUDA graphs do not thrash every 16K tokens.
@@ -167,6 +165,7 @@ pub const Model = struct {
     w: *const weights_.Weights,
     context: usize,
     prompt_rows: usize = prompt_rows,
+    kv_int8: bool = false,
     layout: loop.CacheLayout,
     slots: [max_slots]Slot = undefined,
     slot_pool: ?cuda.DeviceBuffer = null,
@@ -290,9 +289,14 @@ pub const Model = struct {
 
     /// Initialize Inkling-2-Mini device scratch and slot 0 for prompt passes of up to `max_rows` tokens.
     pub fn initWithRows(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, k: *const Kernels, context: usize, max_rows: usize) !Model {
+        return initWithOpts(gpa, d, s, w, k, context, max_rows, false);
+    }
+
+    /// Initialize Inkling-2-Mini device scratch and slot 0; `kv_int8` halves global KV bytes via symmetric INT8.
+    pub fn initWithOpts(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, k: *const Kernels, context: usize, max_rows: usize, kv_int8: bool) !Model {
         if (max_rows < round_rows or max_rows > prompt_rows) return error.BadLoopRows;
-        const layout = try loop.CacheLayout.initWithRows(&w.c.text, &w.p, @intCast(context), @intCast(max_rows));
-        var m: Model = .{ .gpa = gpa, .d = d, .w = w, .context = context, .prompt_rows = max_rows, .layout = layout };
+        const layout = try loop.CacheLayout.initWithOpts(&w.c.text, &w.p, @intCast(context), @intCast(max_rows), kv_int8);
+        var m: Model = .{ .gpa = gpa, .d = d, .w = w, .context = context, .prompt_rows = max_rows, .kv_int8 = kv_int8, .layout = layout };
         errdefer m.deinitBuffers();
         const c = w.c.text;
         const h: usize = c.hidden;
@@ -480,7 +484,7 @@ pub const Model = struct {
         const decode_global = (rows == 1 or (p5_opt and rows <= window_rows)) and (if (m.reserve_stride != 0) !m.reserve_decode_splitk else if (longctx_opt) max_pos < attention.global_sub else global_stride == 1);
         if (decodeGraphOn() and hoist_tiles and rows <= window_rows) {
             try m.graphs.begin(m.gpa, if (rows == 1) .decode else .window);
-            for ([_]u64{ rows, head0, heads, @intFromBool(record), m.slot, global_stride, @intFromBool(p3_opt), @intFromBool(m.s.taps != 0), @intFromBool(longctx_opt), @intFromBool(decode_global), @intFromBool(p5_opt) }) |w| try m.graphs.word(w);
+            for ([_]u64{ rows, head0, heads, @intFromBool(record), m.slot, global_stride, @intFromBool(p3_opt), @intFromBool(m.s.taps != 0), @intFromBool(longctx_opt), @intFromBool(decode_global), @intFromBool(p5_opt), @intFromBool(m.kv_int8) }) |w| try m.graphs.word(w);
             if (try m.graphs.run(s, step)) return;
         }
         try step.prepare();
@@ -533,7 +537,7 @@ pub const Model = struct {
         const decode_global = (rows == batch.len) and (if (longctx_opt) max_pos < attention.global_sub else global_stride == 1);
         if (decodeGraphOn()) {
             try m.graphs.begin(m.gpa, .batch);
-            for ([_]u64{ rows, batch.len, n_tiles, max_seg_rows, global_stride, @intFromBool(loop_opt), @intFromBool(p3_opt), @intFromBool(m.s.taps != 0), @intFromBool(longctx_opt), @intFromBool(decode_global), @intFromBool(p5_opt) }) |w| try m.graphs.word(w);
+            for ([_]u64{ rows, batch.len, n_tiles, max_seg_rows, global_stride, @intFromBool(loop_opt), @intFromBool(p3_opt), @intFromBool(m.s.taps != 0), @intFromBool(longctx_opt), @intFromBool(decode_global), @intFromBool(p5_opt), @intFromBool(m.kv_int8) }) |w| try m.graphs.word(w);
             if (try m.graphs.run(s, step)) return;
         }
         try step.prepare();

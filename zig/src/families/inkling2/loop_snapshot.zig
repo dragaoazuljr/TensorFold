@@ -8,6 +8,7 @@ pub const Saved = struct {
     visits: u32,
     passes: u32,
     hidden: u32,
+    kv_int8: bool = false,
     buf: cuda.DeviceBuffer,
 };
 
@@ -18,7 +19,8 @@ pub fn snapshotBytes(m: *const engine.Model, at: usize) u64 {
         const layer = m.w.p.at(m.w.p.visits[v].layer);
         const global = layer.kind == .global;
         const count = if (global) at else @min(at, m.w.c.text.window - 1);
-        const row = @as(u64, layer.heads.kv) * layer.heads.dim * 2;
+        const hb: u64 = if (global and m.kv_int8) @as(u64, layer.heads.dim) + 2 else @as(u64, layer.heads.dim) * 2;
+        const row = @as(u64, layer.heads.kv) * hb;
         bytes += 2 * count * row;
     }
     return bytes;
@@ -31,8 +33,9 @@ fn copyState(m: *const engine.Model, s: cuda.Stream, saved: *const Saved, out: b
         const visit = m.w.p.visits[v];
         const layer = m.w.p.at(visit.layer);
         const geometry = m.layerGeometry(visit.layer);
-        const rb = @as(usize, layer.heads.dim) * 2;
         const global = layer.kind == .global;
+        const use_i8 = global and m.kv_int8;
+        const rb: usize = if (use_i8) layer.heads.dim else @as(usize, layer.heads.dim) * 2;
         const count = if (global) at else @min(at, m.w.c.text.window - 1);
         const first = at - count;
         const cache = m.cacheOf(visit.cache_slot);
@@ -49,6 +52,20 @@ fn copyState(m: *const engine.Model, s: cuda.Stream, saved: *const Saved, out: b
                 off += n * rb;
                 pos += n;
             }
+            if (use_i8) {
+                const sbase = k_or_v + @as(usize, layer.heads.kv) * geometry.ring * rb + head * geometry.ring * 2;
+                var spos = first;
+                while (spos < at) {
+                    const row = spos % geometry.ring;
+                    const n = @min(at - spos, geometry.ring - row);
+                    const dev = sbase + row * 2;
+                    const src = if (out) dev else saved.buf.ptr + off;
+                    const dst = if (out) saved.buf.ptr + off else dev;
+                    try m.copy(s, dst, src, n * 2);
+                    off += n * 2;
+                    spos += n;
+                }
+            }
         };
     }
     const conv = m.slotBase() + m.layout.at(0).conv_offset;
@@ -62,7 +79,7 @@ pub fn save(m: *const engine.Model, s: cuda.Stream, at: u32) !*Saved {
     const saved = try gpa.create(Saved);
     errdefer gpa.destroy(saved);
     const lp = m.w.c.text.loop.?;
-    saved.* = .{ .at = at, .visits = m.w.p.n_visits, .passes = lp.passes, .hidden = m.w.c.text.hidden, .buf = try cuda.DeviceBuffer.alloc(m.d, @intCast(@max(snapshotBytes(m, at), 256))) };
+    saved.* = .{ .at = at, .visits = m.w.p.n_visits, .passes = lp.passes, .hidden = m.w.c.text.hidden, .kv_int8 = m.kv_int8, .buf = try cuda.DeviceBuffer.alloc(m.d, @intCast(@max(snapshotBytes(m, at), 256))) };
     errdefer saved.buf.free();
     try copyState(m, s, saved, true);
     return saved;
@@ -70,7 +87,7 @@ pub fn save(m: *const engine.Model, s: cuda.Stream, at: u32) !*Saved {
 
 pub fn restore(m: *const engine.Model, s: cuda.Stream, saved: *const Saved) !void {
     const lp = m.w.c.text.loop.?;
-    if (saved.visits != m.w.p.n_visits or saved.passes != lp.passes or saved.hidden != m.w.c.text.hidden)
+    if (saved.visits != m.w.p.n_visits or saved.passes != lp.passes or saved.hidden != m.w.c.text.hidden or saved.kv_int8 != m.kv_int8)
         return error.StateOfAnotherModel;
     if (saved.at == 0 or saved.at > m.context or saved.buf.len < snapshotBytes(m, saved.at)) return error.BadLoopSnapshot;
     try copyState(m, s, saved, false);

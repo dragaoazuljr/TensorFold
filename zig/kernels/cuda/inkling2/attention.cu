@@ -3,6 +3,7 @@
 #include <cuda_bf16.h>
 
 #include "common/qmm_frag.cuh"
+#include "kv_int8_p5.cuh"
 
 namespace ink2 {
 
@@ -43,6 +44,7 @@ __device__ __forceinline__ void clip(float* x, float thr) {
 }
 
 // Per row and head: q = clip(q * q_scale) (* tau), rel = clip(rel * rel_scale) (* tau), k = clip(k), v = rms(v).
+template <bool KV_I8 = false>
 __device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, const uint16_t* __restrict__ k_raw,
                                         const uint16_t* __restrict__ v_raw, const uint16_t* __restrict__ rel_raw,
                                         const uint16_t* __restrict__ q_scale, const uint16_t* __restrict__ rel_scale,
@@ -94,8 +96,12 @@ __device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, cons
         for (int i = 0; i < 4; ++i) x[i] *= r;
     }
     const Seg s = segs[rseg[row]];
-    uint16_t* dst = (key ? kc : vc) + s.off + (static_cast<size_t>(h) * ring + pos % ring) * kDim;
-    *reinterpret_cast<uint2*>(dst + lane * 4) = make_uint2(pack(tobf(x[0]), tobf(x[1])), pack(tobf(x[2]), tobf(x[3])));
+    if constexpr (KV_I8) {
+        ink2kv8::storeHeadI8(key ? kc : vc, s.off, kv_heads, ring, h, pos % ring, x, lane);
+    } else {
+        uint16_t* dst = (key ? kc : vc) + s.off + (static_cast<size_t>(h) * ring + pos % ring) * kDim;
+        *reinterpret_cast<uint2*>(dst + lane * 4) = make_uint2(pack(tobf(x[0]), tobf(x[1])), pack(tobf(x[2]), tobf(x[3])));
+    }
 }
 
 }  // namespace ink2
@@ -114,7 +120,11 @@ using ink2::Seg;
         ring, global, qk_clip, rel_clip, floor_pos, alpha, eps
 
 extern "C" __global__ void tf_ink2_prep(TF_INK2_PREP_ARGS) {
-    ink2::prepRow(TF_INK2_PREP_PASS);
+    ink2::prepRow<false>(TF_INK2_PREP_PASS);
+}
+
+extern "C" __global__ void tf_ink2_prep_i8(TF_INK2_PREP_ARGS) {
+    ink2::prepRow<true>(TF_INK2_PREP_PASS);
 }
 
 // tab[row, head, d] = bf16(rel[row, head, :] . proj[:, d]) for d < 1024, fp32 sums in tap order (rel_logits_proj).
@@ -258,7 +268,7 @@ __device__ __forceinline__ float scaled(float o, float a, float p, float b) {
 }
 
 // 64 (row, head) pairs of a key head over a block's keys (FOLD: a global chunk, split: a sub-chunk, else a chunk).
-template <bool FOLD>
+template <bool FOLD, bool KV_I8 = false>
 __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc,
                                          const uint16_t* __restrict__ vc, const uint16_t* __restrict__ tab,
                                          const Seg* __restrict__ segs, const int2* __restrict__ tiles,
@@ -328,9 +338,14 @@ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const u
                 const int kp = kt + key;
                 uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
                 if (kp >= k_lo && kp <= k_hi) {
-                    const size_t at = head_base + (slot0 + key) * kDim + col;
-                    kv = *reinterpret_cast<const uint4*>(kc + at);
-                    vv = *reinterpret_cast<const uint4*>(vc + at);
+                    if constexpr (KV_I8) {
+                        kv = ink2kv8::loadDeq8(kc, s.off, kv_heads, ring, kvh, slot0 + key, col, true);
+                        vv = ink2kv8::loadDeq8(vc, s.off, kv_heads, ring, kvh, slot0 + key, col, true);
+                    } else {
+                        const size_t at = head_base + (slot0 + key) * kDim + col;
+                        kv = *reinterpret_cast<const uint4*>(kc + at);
+                        vv = *reinterpret_cast<const uint4*>(vc + at);
+                    }
                 }
                 *reinterpret_cast<uint4*>(ks + key * kPad + col) = kv;
                 *reinterpret_cast<uint4*>(vs + key * kPad + col) = vv;
@@ -451,8 +466,34 @@ extern "C" __global__ void __launch_bounds__(128)
     using namespace ink2;
     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
-    attnTile<true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, 0, chunk, c0, chunks, scale,
-                   0, ks, vs);
+    attnTile<true, false>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, 0, chunk, c0, chunks,
+                          scale, 0, ks, vs);
+}
+
+// Per-head symmetric INT8 global KV variants of tf_ink2_attn and tf_ink2_attn_fold.
+extern "C" __global__ void __launch_bounds__(128)
+    tf_ink2_attn_i8(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+                    const uint16_t* __restrict__ tab, const Seg* __restrict__ segs, const int2* __restrict__ tiles,
+                    float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+                    int window, int chunk, int c0, int chunks, float scale, int split) {
+    using namespace ink2;
+    __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+    __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+    attnTile<false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk, c0,
+                          chunks, scale, split, ks, vs);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    tf_ink2_attn_fold_i8(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc,
+                         const uint16_t* __restrict__ vc, const uint16_t* __restrict__ tab,
+                         const Seg* __restrict__ segs, const int2* __restrict__ tiles, float* __restrict__ part_o,
+                         float2* __restrict__ part_ml, int heads, int kv_heads, int ring, int chunk, int c0,
+                         int chunks, float scale) {
+    using namespace ink2;
+    __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+    __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+    attnTile<true, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, 0, chunk, c0, chunks,
+                         scale, 0, ks, vs);
 }
 
 // Per (row, head): its chunks folded in order (subs > 1: each from its sub-chunks first), the sink, then the gate.
@@ -503,3 +544,6 @@ extern "C" __global__ void tf_ink2_merge(const float* __restrict__ part_o, const
 #include "attn_decode.cuh"
 #include "attn_splitk.cuh"
 #include "attn_decode_p5.cuh"
+#define INK2_W3_SELECT
+#define INK2_W3_ATTN
+#include "router_w3.cuh"

@@ -21,6 +21,11 @@ pub const split_rows = 64;
 pub const prompt_pairs = 128;
 pub const prompt_threads = 256;
 pub const prompt_shared = 3 * 2 * tile_keys * head_dim * 2;
+/// Fast fused prompt attention (4 warps, 32/64 keys, <=48.25 KiB SMEM, 0-spill, occ86=2 on 99 KiB GPUs).
+pub const prompt_fast_pairs = 64;
+pub const prompt_fast_threads = 128;
+pub const prompt_fast_shared = 3 * 2 * 32 * head_dim * 2;
+pub const prompt_w3_i8_shared = prompt_fast_shared + 2 * tile_keys * 2;
 
 /// One stream's rows in a call (attention.cu's Seg): rows row0.. at positions p0.., its caches `off` elements in.
 pub const Seg = extern struct { row0: i32, n: i32, p0: i32, pad: i32 = 0, off: i64 };
@@ -112,29 +117,43 @@ pub const PrepConvP5Args = extern struct {
 pub const Kernels = struct {
     mod: cuda.Module,
     prep: cuda.Function,
+    prep_i8: cuda.Function,
     prep_conv_kv: cuda.Function,
     prep_conv_kv_sink: cuda.Function,
     prep_conv_kv_sink_p5: cuda.Function,
+    prep_conv_kv_sink_p5_i8: cuda.Function,
     prep_conv_kv_pf_p5: cuda.Function,
+    prep_conv_kv_pf_p5_i8: cuda.Function,
+    prep_conv_kv_pf_w3: cuda.Function,
+    prep_conv_kv_pf_w3_i8: cuda.Function,
     rel_table: cuda.Function,
     rel_table_vec: cuda.Function,
     rel_table_shared: cuda.Function,
     rel_table_tc: cuda.Function,
     attn: cuda.Function,
+    attn_i8: cuda.Function,
     attn_fold: cuda.Function,
+    attn_fold_i8: cuda.Function,
     attn_decode: cuda.Function,
     attn_decode_p4: cuda.Function,
     attn_decode_p5: cuda.Function,
+    attn_decode_p5_i8: cuda.Function,
     attn_splitk_w4: cuda.Function,
     attn_splitk_w2: cuda.Function,
     attn_splitk_w1: cuda.Function,
+    attn_splitk_w4_i8: cuda.Function,
+    attn_splitk_w2_i8: cuda.Function,
+    attn_splitk_w1_i8: cuda.Function,
     merge: cuda.Function,
     pmod: cuda.Module,
     attn_prompt: cuda.Function,
+    attn_prompt_i8: cuda.Function,
     attn_prompt_sliding: cuda.Function,
     attn_prompt_fused: cuda.Function,
+    attn_prompt_fused_i8: cuda.Function,
     attn_prompt_sliding_fused: cuda.Function,
     attn_prompt_p5: cuda.Function,
+    attn_prompt_p5_i8: cuda.Function,
     attn_prompt_sliding_p5: cuda.Function,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
@@ -145,42 +164,65 @@ pub const Kernels = struct {
         errdefer pmod.unload();
         const attn_prompt = try pmod.function("tf_ink2_attn_prompt");
         try attn_prompt.allowDynamicShared(prompt_shared);
+        const attn_prompt_i8 = try pmod.function("tf_ink2_attn_prompt_i8");
+        try attn_prompt_i8.allowDynamicShared(prompt_shared);
         const attn_prompt_sliding = try pmod.function("tf_ink2_attn_prompt_sliding");
         try attn_prompt_sliding.allowDynamicShared(prompt_shared);
         const attn_prompt_fused = try pmod.function("tf_ink2_attn_prompt_fused");
-        try attn_prompt_fused.allowDynamicShared(prompt_shared);
+        try attn_prompt_fused.allowDynamicShared(prompt_fast_shared);
+        const attn_prompt_fused_i8 = try pmod.function("tf_ink2_attn_prompt_fused_i8");
+        try attn_prompt_fused_i8.allowDynamicShared(prompt_fast_shared);
         const attn_prompt_sliding_fused = try pmod.function("tf_ink2_attn_prompt_sliding_fused");
-        try attn_prompt_sliding_fused.allowDynamicShared(prompt_shared);
+        try attn_prompt_sliding_fused.allowDynamicShared(prompt_fast_shared);
         const attn_prompt_p5 = try pmod.function("tf_ink2_attn_prompt_p5");
-        try attn_prompt_p5.allowDynamicShared(prompt_shared);
-        const attn_prompt_sliding_p5 = try pmod.function("tf_ink2_attn_prompt_sliding_p5");
-        try attn_prompt_sliding_p5.allowDynamicShared(prompt_shared);
+        try attn_prompt_p5.allowDynamicShared(prompt_fast_shared);
+        try attn_prompt_p5.setAttribute(.preferred_shared_memory_carveout, 100);
+        const attn_prompt_p5_i8 = try pmod.function("tf_ink2_attn_prompt_p5_i8");
+        try attn_prompt_p5_i8.allowDynamicShared(prompt_w3_i8_shared);
+        try attn_prompt_p5_i8.setAttribute(.preferred_shared_memory_carveout, 100);
+        const attn_prompt_sliding_p5 = try pmod.function(if (fast_prompt) "tf_ink2_attn_prompt_sliding_w3" else "tf_ink2_attn_prompt_sliding_p5");
+        try attn_prompt_sliding_p5.allowDynamicShared(prompt_fast_shared);
+        try attn_prompt_sliding_p5.setAttribute(.preferred_shared_memory_carveout, 100);
         return .{
             .mod = mod,
             .pmod = pmod,
             .attn_prompt = attn_prompt,
+            .attn_prompt_i8 = attn_prompt_i8,
             .attn_prompt_sliding = attn_prompt_sliding,
             .attn_prompt_fused = attn_prompt_fused,
+            .attn_prompt_fused_i8 = attn_prompt_fused_i8,
             .attn_prompt_sliding_fused = attn_prompt_sliding_fused,
             .attn_prompt_p5 = attn_prompt_p5,
+            .attn_prompt_p5_i8 = attn_prompt_p5_i8,
             .attn_prompt_sliding_p5 = attn_prompt_sliding_p5,
             .prep = try mod.function("tf_ink2_prep"),
+            .prep_i8 = try mod.function("tf_ink2_prep_i8"),
             .prep_conv_kv = try mod.function("tf_ink2_prep_conv_kv"),
             .prep_conv_kv_sink = try mod.function("tf_ink2_prep_conv_kv_sink"),
             .prep_conv_kv_sink_p5 = try mod.function("tf_ink2_prep_conv_kv_sink_p5"),
+            .prep_conv_kv_sink_p5_i8 = try mod.function("tf_ink2_prep_conv_kv_sink_p5_i8"),
             .prep_conv_kv_pf_p5 = try mod.function("tf_ink2_prep_conv_kv_pf_p5"),
+            .prep_conv_kv_pf_p5_i8 = try mod.function("tf_ink2_prep_conv_kv_pf_p5_i8"),
+            .prep_conv_kv_pf_w3 = try mod.function("tf_ink2_prep_conv_kv_pf_w3"),
+            .prep_conv_kv_pf_w3_i8 = try mod.function("tf_ink2_prep_conv_kv_pf_w3_i8"),
             .rel_table = try mod.function("tf_ink2_rel_table"),
             .rel_table_vec = try mod.function("tf_ink2_rel_table_vec"),
             .rel_table_shared = try mod.function("tf_ink2_rel_table_shared"),
             .rel_table_tc = try mod.function("tf_ink2_rel_table_tc"),
             .attn = try mod.function("tf_ink2_attn"),
+            .attn_i8 = try mod.function("tf_ink2_attn_i8"),
             .attn_fold = try mod.function("tf_ink2_attn_fold"),
+            .attn_fold_i8 = try mod.function("tf_ink2_attn_fold_i8"),
             .attn_decode = try mod.function("tf_ink2_attn_decode"),
             .attn_decode_p4 = try mod.function("tf_ink2_attn_decode_p4"),
             .attn_decode_p5 = try mod.function("tf_ink2_attn_decode_p5"),
+            .attn_decode_p5_i8 = try mod.function("tf_ink2_attn_decode_p5_i8"),
             .attn_splitk_w4 = try mod.function("tf_ink2_attn_splitk_w4"),
             .attn_splitk_w2 = try mod.function("tf_ink2_attn_splitk_w2"),
             .attn_splitk_w1 = try mod.function("tf_ink2_attn_splitk_w1"),
+            .attn_splitk_w4_i8 = try mod.function("tf_ink2_attn_splitk_w4_i8"),
+            .attn_splitk_w2_i8 = try mod.function("tf_ink2_attn_splitk_w2_i8"),
+            .attn_splitk_w1_i8 = try mod.function("tf_ink2_attn_splitk_w1_i8"),
             .merge = try mod.function("tf_ink2_merge"),
         };
     }
@@ -208,6 +250,7 @@ pub const Rows = struct {
     last_pos: u32, // the call's latest row position (a global layer's chunks run to it)
     streams: u32 = 1, // segments in `segs`: one stream's prompt rows take the prompt kernel
     max_seg_rows: u32 = 0, // widest segment's rows (0 means `rows`)
+    kv_i8: bool = false, // global layers using per-head symmetric INT8 KV cache
 };
 
 fn int(x: anytype) c_int {
@@ -233,7 +276,7 @@ pub fn prep(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, raw: 
     a.add(int(l.ring));
     a.add(int(@intFromBool(l.tau)));
     for ([_]f32{ c.qk_clip, c.rel_clip, c.floor, c.alpha, c.eps }) |v| a.add(v);
-    try go(k.prep, s, .{ .x = r.rows, .y = r.heads + 2 * r.kv_heads }, 32, &a);
+    try go(if (r.kv_i8) k.prep_i8 else k.prep, s, .{ .x = r.rows, .y = r.heads + 2 * r.kv_heads }, 32, &a);
 }
 
 /// Fused K/V short causal conv + Q/K/V/rel prep for single-row-per-stream decode (bit-exact with convKv + prep).
@@ -243,7 +286,7 @@ pub fn prepConvKv(k: *const Kernels, s: cuda.Stream, r: Rows, arg: PrepConvArgs)
     try go(k.prep_conv_kv, s, .{ .x = r.rows, .y = r.heads + 2 * r.kv_heads }, 32, &a);
 }
 
-/// Phase-4 fused prep_conv_kv + bit-exact 288t sink rowdot in 1 wave (rows=1, C=2304).
+/// Fused prep_conv_kv + bit-exact 288t sink rowdot in 1 wave (rows=1, C=2304).
 pub fn prepConvKvSink(k: *const Kernels, s: cuda.Stream, r: Rows, arg: PrepConvArgs, sink_x: u64, sink_w: u64, sink_out: u64) !void {
     var a: cuda.Args = .{};
     a.add(arg);
@@ -251,31 +294,37 @@ pub fn prepConvKvSink(k: *const Kernels, s: cuda.Stream, r: Rows, arg: PrepConvA
     try go(k.prep_conv_kv_sink, s, .{ .x = r.rows, .y = 2 * r.heads + 2 * r.kv_heads }, 288, &a);
 }
 
-/// Phase-5 fused multi-row prep_conv_kv (9 warps/CTA packed, 1..16r) + 288t uint4 sink rowdot.
+/// Fused multi-row prep_conv_kv (9 warps/CTA packed, 1..16r) + 288t uint4 sink rowdot.
 pub fn prepConvKvSinkP5(k: *const Kernels, s: cuda.Stream, r: Rows, arg: PrepConvP5Args) !void {
     var a: cuda.Args = .{};
     a.add(arg);
     const pkv_ctas = (r.rows * (r.heads + 2 * r.kv_heads) + 8) / 9;
-    try go(k.prep_conv_kv_sink_p5, s, .{ .x = 1, .y = pkv_ctas + r.heads }, 288, &a);
+    try go(if (r.kv_i8) k.prep_conv_kv_sink_p5_i8 else k.prep_conv_kv_sink_p5, s, .{ .x = 1, .y = pkv_ctas + r.heads }, 288, &a);
 }
 
-/// Phase-5 prefill fused conv_kv + prep: 8 rows/CTA (256t), single-stream rows >= 8, no k_conv/v_conv HBM traffic.
+/// Prefill fused conv_kv + prep: register-sliding chunk=16 (>=64r) or 8r/CTA (<64r).
 pub fn prepConvKvPfP5(k: *const Kernels, s: cuda.Stream, r: Rows, arg: PrepConvP5Args) !void {
     var a: cuda.Args = .{};
     a.add(arg);
-    try go(k.prep_conv_kv_pf_p5, s, .{ .x = (r.rows + 7) / 8, .y = r.heads + 2 * r.kv_heads }, 256, &a);
+    if (r.rows >= 64) {
+        const chunk: u32 = 16;
+        a.add(int(chunk));
+        return go(if (r.kv_i8) k.prep_conv_kv_pf_w3_i8 else k.prep_conv_kv_pf_w3, s, .{ .x = (r.rows + 8 * chunk - 1) / (8 * chunk), .y = r.heads + 2 * r.kv_heads }, 256, &a);
+    }
+    try go(if (r.kv_i8) k.prep_conv_kv_pf_p5_i8 else k.prep_conv_kv_pf_p5, s, .{ .x = (r.rows + 7) / 8, .y = r.heads + 2 * r.kv_heads }, 256, &a);
 }
 
-/// Phase-5 prompt attention with fused on-the-fly TC rel_proj (skips rel_table launch and 4.6 GB tab HBM reads).
+/// Single-pass fused prompt attention with L1-direct TC rel_proj (4w, 64k, 48.0/48.25 KiB, 168 regs, occ86=2/occ80=3).
 pub fn attendPromptP5(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, q: u64, kv: Cache, rel: u64, proj: u64, sink: u64, gate: u64, out: u64) !void {
     const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
     var p: cuda.Args = .{};
     for ([_]u64{ q, kv.k, kv.v, rel, proj, r.segs, sink, gate, out }) |v| p.add(v);
-    for ([_]u32{ r.heads, r.kv_heads, l.ring, if (l.window > 0) l.window else l.chunk }) |v| p.add(int(v));
+    for ([_]u32{ r.heads, r.kv_heads, l.ring, if (l.window > 0) l.window else (r.last_pos + 1) }) |v| p.add(int(v));
     p.add(scale);
-    const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
-    const f = if (l.window > 0) k.attn_prompt_sliding_p5 else k.attn_prompt_p5;
-    try goShared(f, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_threads, prompt_shared, &p);
+    const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_fast_pairs) catch unreachable;
+    const f = if (l.window > 0) k.attn_prompt_sliding_p5 else if (r.kv_i8) k.attn_prompt_p5_i8 else k.attn_prompt_p5;
+    const sh: u32 = if (l.window == 0 and r.kv_i8) prompt_w3_i8_shared else prompt_fast_shared;
+    try goShared(f, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_fast_threads, sh, &p);
 }
 
 /// The bias table of each (row, head): its rel vector against the layer's rel_logits_proj [16][1024].
@@ -314,17 +363,17 @@ pub fn attendDecodeOpt(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, q: 
     try go(if (p4_opt) k.attn_decode_p4 else k.attn_decode, s, .{ .x = r.rows, .y = r.kv_heads }, 128, &a);
 }
 
-/// Phase-5 decode/verify attention: handles both multi-stream (1u/8u/16u) and single-stream multi-row verify (1u t6).
+/// Decode/verify attention: handles both multi-stream (1u/8u/16u) and single-stream multi-row verify.
 pub fn attendDecodeP5(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, q: u64, kv: Cache, rel: u64, proj: u64, sink: u64, gate: u64, out: u64) !void {
     const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
     var a: cuda.Args = .{};
     for ([_]u64{ q, kv.k, kv.v, rel, proj, sink, gate, r.pos, r.seg_of, r.segs, out }) |v| a.add(v);
     for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window, l.chunk }) |v| a.add(int(v));
     a.add(scale);
-    try go(k.attn_decode_p5, s, .{ .x = r.rows, .y = r.kv_heads }, 128, &a);
+    try go(if (r.kv_i8) k.attn_decode_p5_i8 else k.attn_decode_p5, s, .{ .x = r.rows, .y = r.kv_heads }, 128, &a);
 }
 
-/// Phase-3 attention dispatch: uses fused prompt kernels (no merge launch) when single-chunk prompt, else attendOpt.
+/// Attention dispatch: uses fused prompt kernels (no merge launch) when single-chunk prompt, else attendOpt.
 pub fn attendP3(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32, slots: usize, q: u64, kv: Cache, tab: u64, part_o: u64, part_ml: u64, sink: u64, gate: u64, out: u64, fast_sliding: bool, p3_opt: bool) !void {
     return attendP3SplitK(k, s, r, l, stride, slots, q, kv, tab, part_o, part_ml, sink, gate, out, fast_sliding, p3_opt, false);
 }
@@ -338,16 +387,16 @@ pub fn attendP3SplitK(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stri
             for ([_]u64{ q, kv.k, kv.v, tab, r.segs, sink, gate, out }) |v| p.add(v);
             for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window }) |v| p.add(int(v));
             p.add(scale);
-            const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
-            return goShared(k.attn_prompt_sliding_fused, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_threads, prompt_shared, &p);
+            const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_fast_pairs) catch unreachable;
+            return goShared(k.attn_prompt_sliding_fused, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_fast_threads, prompt_fast_shared, &p);
         }
         if (l.window == 0 and stride == 1 and !split(r, stride, slots)) {
             var p: cuda.Args = .{};
             for ([_]u64{ q, kv.k, kv.v, tab, r.segs, sink, gate, out }) |v| p.add(v);
             for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk }) |v| p.add(int(v));
             p.add(scale);
-            const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
-            return goShared(k.attn_prompt_fused, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_threads, prompt_shared, &p);
+            const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_fast_pairs) catch unreachable;
+            return goShared(if (r.kv_i8) k.attn_prompt_fused_i8 else k.attn_prompt_fused, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_fast_threads, prompt_fast_shared, &p);
         }
     }
     return attendOptSplitK(k, s, r, l, stride, slots, q, kv, tab, part_o, part_ml, sink, gate, out, fast_sliding, fast_splitk);
@@ -395,13 +444,16 @@ fn attendOptSplitK(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride:
             a.add(scale);
             const seg_rows = if (r.max_seg_rows > 0) r.max_seg_rows else r.rows;
             const max_pairs = seg_rows * (r.heads / r.kv_heads);
-            const fn_k = if (max_pairs <= 16) k.attn_splitk_w4 else if (max_pairs <= 32) k.attn_splitk_w2 else k.attn_splitk_w1;
+            const fn_k = if (r.kv_i8)
+                (if (max_pairs <= 16) k.attn_splitk_w4_i8 else if (max_pairs <= 32) k.attn_splitk_w2_i8 else k.attn_splitk_w1_i8)
+            else
+                (if (max_pairs <= 16) k.attn_splitk_w4 else if (max_pairs <= 32) k.attn_splitk_w2 else k.attn_splitk_w1);
             try go(fn_k, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = slots_rh }, 128, &a);
         } else {
             for ([_]u32{ r.heads, r.kv_heads, l.ring, 0, l.chunk, 0, slots_rh }) |v| a.add(int(v));
             a.add(scale);
             a.add(int(1));
-            try go(k.attn, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = slots_rh }, 128, &a);
+            try go(if (r.kv_i8) k.attn_i8 else k.attn, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = slots_rh }, 128, &a);
         }
     } else if (r.streams == 1) { // one stream's rows: 128 pairs a block share each K/V tile, the fold's bits
         var p: cuda.Args = .{};
@@ -409,11 +461,11 @@ fn attendOptSplitK(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride:
         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| p.add(int(v));
         p.add(scale);
         const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
-        try goShared(k.attn_prompt, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, prompt_threads, prompt_shared, &p);
+        try goShared(if (r.kv_i8) k.attn_prompt_i8 else k.attn_prompt, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, prompt_threads, prompt_shared, &p);
     } else { // a block a chunk, its sub-chunks folded in order
         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| a.add(int(v));
         a.add(scale);
-        try go(k.attn_fold, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = stride }, 128, &a);
+        try go(if (r.kv_i8) k.attn_fold_i8 else k.attn_fold, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = stride }, 128, &a);
     }
     var b: cuda.Args = .{};
     for ([_]u64{ part_o, part_ml, sink, gate, r.pos, out }) |v| b.add(v);

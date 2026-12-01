@@ -21,7 +21,7 @@ __device__ __forceinline__ void skLoadHalf(uint16_t* dst, const uint16_t* __rest
     tf_common::cp_commit();
 }
 
-template <int WARPS_PER_M>
+template <int WARPS_PER_M, bool KV_I8 = false>
 __device__ __forceinline__ void attnSplitKBody(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
     const uint16_t* __restrict__ tab, const Seg* __restrict__ segs, const int2* __restrict__ tiles,
@@ -48,7 +48,9 @@ __device__ __forceinline__ void attnSplitKBody(
     const int b_hi = b_lo + kSub - 1;
     if (b_lo > tile_hi) return;
 
-    __shared__ __align__(16) uint16_t buf[2 * kSkTile];
+    __shared__ __align__(16) uint16_t buf[KV_I8 ? kSkTile : (2 * kSkTile)];
+    __shared__ __align__(16) uint8_t qbuf[KV_I8 ? 2 : 1][KV_I8 ? (kSkHalf * kDim) : 1];
+    __shared__ __align__(16) uint16_t sbuf[KV_I8 ? 2 : 1][KV_I8 ? kSkHalf : 1];
     __shared__ float sh_mx[kMGroups][16][WARPS_PER_M > 1 ? WARPS_PER_M : 1];
     __shared__ __align__(16) uint16_t sh_p[WARPS_PER_M > 1 ? kMGroups : 1][WARPS_PER_M > 1 ? 16 : 1][WARPS_PER_M > 1 ? kKeys : 1];
 
@@ -87,12 +89,23 @@ __device__ __forceinline__ void attnSplitKBody(
     float l[2] = {0.0f, 0.0f};
 
     const size_t head_base = s.off + static_cast<size_t>(kvh) * ring * kDim;
+    const uint8_t* kq = KV_I8 ? ink2kv8::qHeadPtr(kc, s.off, ring, kvh) : nullptr;
+    const uint16_t* ks_p = KV_I8 ? ink2kv8::sHeadPtr(kc, s.off, kv_heads, ring, kvh) : nullptr;
+    const uint8_t* vq = KV_I8 ? ink2kv8::qHeadPtr(vc, s.off, ring, kvh) : nullptr;
+    const uint16_t* vs_p = KV_I8 ? ink2kv8::sHeadPtr(vc, s.off, kv_heads, ring, kvh) : nullptr;
     const int k_lo = b_lo, k_hi = min(b_hi, tile_hi);
     const int kt0 = k_lo & ~(kKeys - 1);
     const int n_base = mw * kNPerWarp;
 
-    skLoadHalf(buf, kc, head_base, ring, kt0, k_lo, k_hi);
-    skLoadHalf(buf + kSkTile, kc, head_base, ring, kt0 + kSkHalf, k_lo, k_hi);
+    if constexpr (KV_I8) {
+        ink2kv8::cpRowsI8<kSkHalf, 128>(qbuf[0], sbuf[0], kq, ks_p, ring, kt0, k_lo, k_hi);
+        tf_common::cp_commit();
+        ink2kv8::cpRowsI8<kSkHalf, 128>(qbuf[1], sbuf[1], kq, ks_p, ring, kt0 + kSkHalf, k_lo, k_hi);
+        tf_common::cp_commit();
+    } else {
+        skLoadHalf(buf, kc, head_base, ring, kt0, k_lo, k_hi);
+        skLoadHalf(buf + kSkTile, kc, head_base, ring, kt0 + kSkHalf, k_lo, k_hi);
+    }
 
     for (int kt = kt0; kt <= k_hi; kt += kKeys) {
         const bool has_next = kt + kKeys <= k_hi;
@@ -100,6 +113,12 @@ __device__ __forceinline__ void attnSplitKBody(
 
         tf_common::cp_wait<1>();
         __syncthreads();
+        if constexpr (KV_I8) {
+            ink2kv8::unpackSwizI8<kSkHalf, 128>(buf, qbuf[0], sbuf[0], kt, k_lo, k_hi);
+            __syncthreads();
+            ink2kv8::cpRowsI8<kSkHalf, 128>(qbuf[0], sbuf[0], vq, vs_p, ring, kt, k_lo, k_hi);
+            tf_common::cp_commit();
+        }
         if (busy) {
             const uint16_t* ks0 = buf;
 #pragma unroll
@@ -115,14 +134,22 @@ __device__ __forceinline__ void attnSplitKBody(
                 }
             }
         }
-        __syncthreads();
-        skLoadHalf(buf, vc, head_base, ring, kt, k_lo, k_hi);
+        if constexpr (!KV_I8) {
+            __syncthreads();
+            skLoadHalf(buf, vc, head_base, ring, kt, k_lo, k_hi);
+        }
 
         tf_common::cp_wait<1>();
         __syncthreads();
+        if constexpr (KV_I8) {
+            ink2kv8::unpackSwizI8<kSkHalf, 128>(buf, qbuf[1], sbuf[1], kt + kSkHalf, k_lo, k_hi);
+            __syncthreads();
+            ink2kv8::cpRowsI8<kSkHalf, 128>(qbuf[1], sbuf[1], vq, vs_p, ring, kt + kSkHalf, k_lo, k_hi);
+            tf_common::cp_commit();
+        }
         float mx[2] = {-INFINITY, -INFINITY};
         if (busy) {
-            const uint16_t* ks1 = buf + kSkTile;
+            const uint16_t* ks1 = KV_I8 ? buf : (buf + kSkTile);
 #pragma unroll
             for (int jj = 0; jj < kJPerHalf; ++jj) {
                 const int jl = mw * kJPerHalf + jj;
@@ -178,7 +205,7 @@ __device__ __forceinline__ void attnSplitKBody(
             }
         }
         __syncthreads();
-        skLoadHalf(buf + kSkTile, vc, head_base, ring, kt + kSkHalf, k_lo, k_hi);
+        if constexpr (!KV_I8) skLoadHalf(buf + kSkTile, vc, head_base, ring, kt + kSkHalf, k_lo, k_hi);
 
         float alpha[2] = {1.0f, 1.0f};
         uint32_t pk[WARPS_PER_M == 1 ? 8 : 1][2];
@@ -238,6 +265,12 @@ __device__ __forceinline__ void attnSplitKBody(
 
         tf_common::cp_wait<1>();
         __syncthreads();
+        if constexpr (KV_I8) {
+            ink2kv8::unpackSwizI8<kSkHalf, 128>(buf, qbuf[0], sbuf[0], kt, k_lo, k_hi);
+            __syncthreads();
+            if (has_next) ink2kv8::cpRowsI8<kSkHalf, 128>(qbuf[0], sbuf[0], kq, ks_p, ring, kt + kKeys, k_lo, k_hi);
+            tf_common::cp_commit();
+        }
         if (busy) {
             if constexpr (WARPS_PER_M > 1) {
                 if (mw == 0) {
@@ -278,14 +311,22 @@ __device__ __forceinline__ void attnSplitKBody(
                 }
             }
         }
-        __syncthreads();
-        if (has_next) skLoadHalf(buf, kc, head_base, ring, kt + kKeys, k_lo, k_hi);
-        else tf_common::cp_commit();
+        if constexpr (!KV_I8) {
+            __syncthreads();
+            if (has_next) skLoadHalf(buf, kc, head_base, ring, kt + kKeys, k_lo, k_hi);
+            else tf_common::cp_commit();
+        }
 
         tf_common::cp_wait<1>();
         __syncthreads();
+        if constexpr (KV_I8) {
+            ink2kv8::unpackSwizI8<kSkHalf, 128>(buf, qbuf[1], sbuf[1], kt + kSkHalf, k_lo, k_hi);
+            __syncthreads();
+            if (has_next) ink2kv8::cpRowsI8<kSkHalf, 128>(qbuf[1], sbuf[1], kq, ks_p, ring, kt + kKeys + kSkHalf, k_lo, k_hi);
+            tf_common::cp_commit();
+        }
         if (busy) {
-            const uint16_t* vs1 = buf + kSkTile;
+            const uint16_t* vs1 = KV_I8 ? buf : (buf + kSkTile);
 #pragma unroll
             for (int u = 0; u < 2; ++u) {
                 uint32_t a0, a1, a2, a3;
@@ -310,9 +351,11 @@ __device__ __forceinline__ void attnSplitKBody(
                 }
             }
         }
-        if (has_next) {
-            __syncthreads();
-            skLoadHalf(buf + kSkTile, kc, head_base, ring, kt + kKeys + kSkHalf, k_lo, k_hi);
+        if constexpr (!KV_I8) {
+            if (has_next) {
+                __syncthreads();
+                skLoadHalf(buf + kSkTile, kc, head_base, ring, kt + kKeys + kSkHalf, k_lo, k_hi);
+            }
         }
     }
     tf_common::cp_wait<0>();
@@ -359,5 +402,18 @@ extern "C" __global__ void __launch_bounds__(128, 4) tf_ink2_attn_splitk_w2(TF_I
 
 // Global split-K for <= 64 pairs/tile (M=11..64): 1 warp/16 pairs, 2-stage cp.async 16 KiB smem.
 extern "C" __global__ void __launch_bounds__(128, 2) tf_ink2_attn_splitk_w1(TF_INK2_SPLITK_ARGS) {
-    ink2::attnSplitKBody<1>(TF_INK2_SPLITK_PASS);
+    ink2::attnSplitKBody<1, false>(TF_INK2_SPLITK_PASS);
+}
+
+// Per-head symmetric INT8 global KV variants of split-K (halves HBM reads at long context).
+extern "C" __global__ void __launch_bounds__(128, 4) tf_ink2_attn_splitk_w4_i8(TF_INK2_SPLITK_ARGS) {
+    ink2::attnSplitKBody<4, true>(TF_INK2_SPLITK_PASS);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) tf_ink2_attn_splitk_w2_i8(TF_INK2_SPLITK_ARGS) {
+    ink2::attnSplitKBody<2, true>(TF_INK2_SPLITK_PASS);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2) tf_ink2_attn_splitk_w1_i8(TF_INK2_SPLITK_ARGS) {
+    ink2::attnSplitKBody<1, true>(TF_INK2_SPLITK_PASS);
 }

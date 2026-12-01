@@ -6,6 +6,7 @@ const ops = @import("ops.zig");
 const attention = @import("kernels.zig");
 const modelopt = @import("modelopt.zig");
 const loop_math = @import("loop_math_cuda.zig");
+const loop_w3 = @import("loop_w3_cuda.zig");
 const engine = @import("loop_engine.zig");
 const loop_fitq = @import("loop_fitq.zig");
 const fitq_fuse = @import("loop_fitq_fuse.zig");
@@ -114,6 +115,7 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
     const loop_opt = engine.loopOptOn();
     const p3_opt = loop_opt and engine.p3OptOn();
     const p4_opt = p3_opt and engine.p4OptOn();
+    const p5_opt = p4_opt and engine.p5OptOn();
     const longctx_opt = loop_opt and engine.longctxOptOn();
     const batch_msgs = loop_opt and rows * core_layers <= m.prompt_rows;
     const global_cap_stride = attention.slotsFor(attention.Layer.global(@intCast(m.context)), m.context);
@@ -129,14 +131,18 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
         if (visit.pass >= 2 and visit.layer == lp.core_start) {
             try m.copy(s, partial, m.s.prelude, rows * h * 2);
             n_blocks = 1; // block zero is the embedding; later passes never inherit completed blocks
-            if (batch_msgs) try loop_math.messagesOpt(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm, m.w.cross_kv, m.s.messages, rows, core_layers, h, c.eps, p3_opt);
+            if (batch_msgs) {
+                if (p5_opt and h == 2304) try loop_math.messagesP5(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm, m.w.cross_kv, m.s.messages, rows, core_layers, h, c.eps)
+                else try loop_math.messagesOpt(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm, m.w.cross_kv, m.s.messages, rows, core_layers, h, c.eps, p3_opt);
+            }
         }
         const messages = visit.hasMessages();
         const raw_stride = rows * h * 4;
         const norm_stride = rows * h * 2;
         const core_j: usize = if (messages) visit.layer - lp.core_start else 0;
         if (messages and !batch_msgs) {
-            try loop_math.messagesOpt(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm + 2 * core_j * h * 4, m.w.cross_kv + 2 * core_j * h * 4, m.s.messages, rows, 1, h, c.eps, p3_opt);
+            if (p5_opt and h == 2304) try loop_math.messagesP5(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm + 2 * core_j * h * 4, m.w.cross_kv + 2 * core_j * h * 4, m.s.messages, rows, 1, h, c.eps)
+            else try loop_math.messagesOpt(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm + 2 * core_j * h * 4, m.w.cross_kv + 2 * core_j * h * 4, m.s.messages, rows, 1, h, c.eps, p3_opt);
         }
         const msg_base = if (batch_msgs) m.s.messages + core_j * 4 * raw_stride else m.s.messages;
         const nq: usize = if (layer.kind == .global) 3 else 1;
@@ -145,7 +151,6 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
         var attn_fed: loop_fitq.AttnFed = .none;
         if (messages) {
             if (loop_opt) {
-                try loop_math.arP4Exact(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, nq, true, rows), p3_opt, p4_opt);
                 const role0_out = if (nq == 3) m.s.raw else m.s.t;
                 const zs = rows * loop_math.rank * 2;
                 var g3: loop_math.Gate3Args = .{ .c = @intCast(h), .eps = c.eps };
@@ -156,12 +161,24 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
                     g3.down[role] = ctl.down; g3.forget[role] = ctl.forget; g3.gain[role] = ctl.gain;
                     g3.zeta[role] = m.s.zeta + role * zs; g3.out[role] = if (role == 0) role0_out else m.s.raw + role * raw_stride;
                 }
-                if (p3_opt and h == 2304 and rows <= 16) {
-                    try loop_math.gateP4(&k.loop, s, g3, m.s.rel_table, rows, 3, p4_opt);
-                } else try loop_math.gate3(&k.loop, s, g3, rows);
+                if (p5_opt and h == 2304 and blocks.len + 1 <= 5 and (nq == 1 or nq == 3)) {
+                    const j_stride: u64 = rows * 2 * h * 2;
+                    const joined = [3]u64{ m.s.rel_table, m.s.rel_table + j_stride, m.s.rel_table + 2 * j_stride };
+                    if (rows >= 32 and nq == 1) {
+                        try loop_w3.arJoinNq1(&k.loop.w3, s, m.arBlocks(blocks, partial, query, m.s.raw, 1, true, rows), g3.m, joined);
+                    } else {
+                        try loop_math.arJoinP5(&k.loop, s, .{ .ar = m.arBlocks(blocks, partial, query, m.s.raw, nq, true, rows), .m = g3.m, .joined = joined }, 3);
+                    }
+                    try loop_w3.gateP5Exact(&k.loop, s, g3, m.s.rel_table, m.s.router_done + 4, rows, 3, true);
+                } else {
+                    try loop_math.arP4Exact(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, nq, true, rows), p3_opt, p4_opt);
+                    if (p3_opt and h == 2304 and rows <= 16) {
+                        try loop_math.gateP4(&k.loop, s, g3, m.s.rel_table, rows, 3, p4_opt);
+                    } else try loop_math.gate3(&k.loop, s, g3, rows);
+                }
                 var rn: loop_math.RmsNormArgs = .{ .c = @intCast(h), .eps = c.eps };
                 for (0..3) |role| { rn.in[role] = if (role == 0) role0_out else m.s.raw + role * raw_stride; rn.w[role] = lw.attn.norms[role]; rn.out[role] = m.s.normalized + role * norm_stride; }
-                if (p3_opt and m.fitq != null) attn_fed = try fitq_fuse.tryAttnRmsRotExact(&k.moe, &m.fitq.?, s, visit.layer, rn, rows, h, p4_opt);
+                if (p3_opt and m.fitq != null) attn_fed = if (p5_opt) try fitq_fuse.tryAttnRmsRot(&k.moe, &m.fitq.?, s, visit.layer, rn, rows, h, p4_opt) else try fitq_fuse.tryAttnRmsRotExact(&k.moe, &m.fitq.?, s, visit.layer, rn, rows, h, p4_opt);
                 if (attn_fed == .none) try loop_math.rmsNorm(&k.loop, s, rn, rows, 3);
             } else {
                 if (nq == 3) {
@@ -178,7 +195,7 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
             }
         } else {
             const ma = m.mixArgs(blocks, partial, query, lw.attn.norms, m.s.normalized, nq, true, rows);
-            if (p3_opt and m.fitq != null) attn_fed = try fitq_fuse.tryAttnMixRotExact(&k.moe, &m.fitq.?, s, visit.layer, ma, nq, h, p4_opt);
+            if (p3_opt and m.fitq != null) attn_fed = if (p5_opt) try fitq_fuse.tryAttnMixRot(&k.moe, &m.fitq.?, s, visit.layer, ma, nq, h, p4_opt) else try fitq_fuse.tryAttnMixRotExact(&k.moe, &m.fitq.?, s, visit.layer, ma, nq, h, p4_opt);
             if (attn_fed == .none) try ops.mixOpt(&k.glue, s, ma, loop_opt);
         }
         const u_q = m.s.normalized;
@@ -247,14 +264,20 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
                 .last_pos = @intCast(max_pos),
                 .streams = @intCast(chains.len),
                 .max_seg_rows = @intCast(max_seg_rows),
+                .kv_i8 = m.kv_int8 and layer.kind == .global,
             };
             const cache = m.cacheOfSlot(0, visit.cache_slot);
             const stride = if (loop_opt and layer.kind == .global) attention.slotsFor(geometry, max_pos + 1) else base_stride;
             try attention.prep(&k.attn, s, r, geometry, prep, .{ m.s.q_raw, m.s.k_conv, m.s.v_conv, m.s.rel_raw }, .{ lw.attn.q_scale, lw.attn.rel_scale }, m.s.q_prepared, m.s.rel_prepared, cache);
-            if (loop_opt) {
-                try attention.relTableOpt(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table, false);
-            } else try attention.relTable(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
-            try attention.attendP3SplitK(&k.attn, s, r, geometry, stride, part_capacity, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink, m.s.gate, m.s.attn_heads, loop_opt, false, longctx_opt);
+            const decode_global_ok = if (longctx_opt) max_pos < attention.global_sub else stride == 1;
+            if (p5_opt and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
+                try attention.attendDecodeP5(&k.attn, s, r, geometry, m.s.q_prepared, cache, m.s.rel_prepared, lw.attn.rel_proj, m.s.sink, m.s.gate, m.s.attn_heads);
+            } else {
+                if (loop_opt) {
+                    try attention.relTableOpt(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table, false);
+                } else try attention.relTable(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
+                try attention.attendP3SplitK(&k.attn, s, r, geometry, stride, part_capacity, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink, m.s.gate, m.s.attn_heads, loop_opt, false, longctx_opt);
+            }
         } else for (ps, 0..) |p, i| {
             m.slot = p.slot;
             const r0 = p.row0;
@@ -268,16 +291,22 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
                 .tiles = m.s.tiles + (i * 2 + kind_i) * max_tiles * @sizeOf(attention.Tile),
                 .n_tiles = @intCast(p.n_tiles[kind_i]),
                 .last_pos = @intCast(p.p0 + p.n - 1),
+                .kv_i8 = m.kv_int8 and layer.kind == .global,
             };
             const cache = m.cacheOf(visit.cache_slot);
             const q_prepared = m.s.q_prepared + r0 * q_width * 2;
             const rel_prepared = m.s.rel_prepared + r0 * rel_width * 2;
             const stride = if (loop_opt and layer.kind == .global) attention.slotsFor(geometry, p.p0 + p.n) else base_stride;
             try attention.prep(&k.attn, s, r, geometry, prep, .{ m.s.q_raw + r0 * q_width * 2, m.s.k_conv + r0 * kv_width * 2, m.s.v_conv + r0 * kv_width * 2, m.s.rel_raw + r0 * rel_width * 2 }, .{ lw.attn.q_scale, lw.attn.rel_scale }, q_prepared, rel_prepared, cache);
-            if (loop_opt) {
-                try attention.relTableOpt(&k.attn, s, r, rel_prepared, lw.attn.rel_proj, m.s.rel_table, false);
-            } else try attention.relTable(&k.attn, s, r, rel_prepared, lw.attn.rel_proj, m.s.rel_table);
-            try attention.attendP3SplitK(&k.attn, s, r, geometry, stride, part_capacity, q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink + r0 * layer.heads.q * 2, m.s.gate + r0 * q_width * 2, m.s.attn_heads + r0 * q_width * 2, loop_opt, false, longctx_opt);
+            const decode_global_ok = if (longctx_opt) (p.p0 + p.n - 1) < attention.global_sub else stride == 1;
+            if (p5_opt and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
+                try attention.attendDecodeP5(&k.attn, s, r, geometry, q_prepared, cache, rel_prepared, lw.attn.rel_proj, m.s.sink + r0 * layer.heads.q * 2, m.s.gate + r0 * q_width * 2, m.s.attn_heads + r0 * q_width * 2);
+            } else {
+                if (loop_opt) {
+                    try attention.relTableOpt(&k.attn, s, r, rel_prepared, lw.attn.rel_proj, m.s.rel_table, false);
+                } else try attention.relTable(&k.attn, s, r, rel_prepared, lw.attn.rel_proj, m.s.rel_table);
+                try attention.attendP3SplitK(&k.attn, s, r, geometry, stride, part_capacity, q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink + r0 * layer.heads.q * 2, m.s.gate + r0 * q_width * 2, m.s.attn_heads + r0 * q_width * 2, loop_opt, false, longctx_opt);
+            }
         }
         if (m.w.fitq) |*fw| {
             try loop_fitq.forwardWo(&k.fitq.?.fitq, &k.glue, s, &m.fitq.?, visit.layer, fw.layers[visit.layer].wo, m.s.attn_heads, m.s.attn_out, rows, h, q_width, p4_opt);
@@ -288,7 +317,7 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
             n_blocks += 1;
         }
         if (batch_conv) {
-            try ops.convOpt(&k.glue, s, .{
+            try ops.convP5(&k.glue, s, .{
                 .x = m.s.attn_out,
                 .state = m.convOfSlot(0, visit.cache_slot, 2),
                 .w = lw.attn_conv,
@@ -301,7 +330,7 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
                 .c = @intCast(h),
                 .rows = @intCast(max_seg_rows),
                 .mode = 1,
-            }, ps.len, p3_opt);
+            }, ps.len, p3_opt, p5_opt);
         } else for (ps) |p| {
             m.slot = p.slot;
             try ops.convOpt(&k.glue, s, .{
@@ -322,29 +351,44 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
         const mlp_blocks = m.s.blocks[0..n_blocks];
         const fuse_rot = loop_opt and if (m.w.fitq) |*fw| (loop_fitq.canFuseMlpRot(fw.layers[visit.layer].experts.layer, h) and (messages or n_blocks + 1 <= 5)) else false;
         if (messages) {
-            try loop_math.arP4Exact(&k.loop, s, m.arBlocks(mlp_blocks, m.s.t, mlp_query, m.s.raw, 1, false, rows), p3_opt, p4_opt);
             const ctl = lw.controllers[3];
             if (loop_opt) {
-                if (p3_opt and h == 2304 and rows <= 16) {
+                if (p5_opt and h == 2304 and mlp_blocks.len + 1 <= 5) {
+                    try loop_math.arJoinP5(&k.loop, s, .{
+                        .ar = m.arBlocks(mlp_blocks, m.s.t, mlp_query, m.s.raw, 1, false, rows),
+                        .m = .{ msg_base + 3 * raw_stride, 0, 0 },
+                        .joined = .{ m.s.rel_table, 0, 0 },
+                    }, 1);
                     var g1: loop_math.Gate3Args = .{ .c = @intCast(h), .eps = c.eps };
                     g1.h[0] = m.s.raw; g1.m[0] = msg_base + 3 * raw_stride; g1.down[0] = ctl.down;
                     g1.forget[0] = ctl.forget; g1.gain[0] = ctl.gain; g1.zeta[0] = m.s.zeta; g1.out[0] = m.s.raw;
-                    try loop_math.gateP4(&k.loop, s, g1, m.s.rel_table, rows, 1, p4_opt);
-                } else try loop_math.gate(&k.loop, s, m.s.raw, msg_base + 3 * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.raw, rows, h, c.eps);
+                    try loop_w3.gateP5Exact(&k.loop, s, g1, m.s.rel_table, m.s.router_done + 4, rows, 1, true);
+                } else {
+                    try loop_math.arP4Exact(&k.loop, s, m.arBlocks(mlp_blocks, m.s.t, mlp_query, m.s.raw, 1, false, rows), p3_opt, p4_opt);
+                    if (p3_opt and h == 2304 and rows <= 16) {
+                        var g1: loop_math.Gate3Args = .{ .c = @intCast(h), .eps = c.eps };
+                        g1.h[0] = m.s.raw; g1.m[0] = msg_base + 3 * raw_stride; g1.down[0] = ctl.down;
+                        g1.forget[0] = ctl.forget; g1.gain[0] = ctl.gain; g1.zeta[0] = m.s.zeta; g1.out[0] = m.s.raw;
+                        try loop_math.gateP4(&k.loop, s, g1, m.s.rel_table, rows, 1, p4_opt);
+                    } else try loop_math.gate(&k.loop, s, m.s.raw, msg_base + 3 * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.raw, rows, h, c.eps);
+                }
                 if (fuse_rot) {
-                    try fitq_fuse.runMlpRmsRotExact(&k.moe, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, s, m.s.raw, lw.mlp_norm, m.s.normalized, rows, h, c.eps, p3_opt, p4_opt);
+                    if (p5_opt) try fitq_fuse.runMlpRmsRot(&k.moe, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, s, m.s.raw, lw.mlp_norm, m.s.normalized, rows, h, c.eps, p3_opt, p4_opt)
+                    else try fitq_fuse.runMlpRmsRotExact(&k.moe, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, s, m.s.raw, lw.mlp_norm, m.s.normalized, rows, h, c.eps, p3_opt, p4_opt);
                 } else {
                     var rn: loop_math.RmsNormArgs = .{ .c = @intCast(h), .eps = c.eps };
                     rn.in[0] = m.s.raw; rn.w[0] = lw.mlp_norm; rn.out[0] = m.s.normalized;
                     try loop_math.rmsNorm(&k.loop, s, rn, rows, 1);
                 }
             } else {
+                try loop_math.arP4Exact(&k.loop, s, m.arBlocks(mlp_blocks, m.s.t, mlp_query, m.s.raw, 1, false, rows), p3_opt, p4_opt);
                 try loop_math.gate(&k.loop, s, m.s.raw, msg_base + 3 * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.raw, rows, h, c.eps);
                 try ops.mix(&k.glue, s, m.mixArgs(&.{}, m.s.raw, 0, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows));
             }
         } else if (fuse_rot) {
             const ma = m.mixArgs(mlp_blocks, m.s.t, mlp_query, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows);
-            try fitq_fuse.runMlpMixRotExact(&k.moe, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, s, ma, h, p3_opt, p4_opt);
+            if (p5_opt) try fitq_fuse.runMlpMixRot(&k.moe, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, s, ma, h, p3_opt, p4_opt)
+            else try fitq_fuse.runMlpMixRotExact(&k.moe, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, s, ma, h, p3_opt, p4_opt);
         } else {
             try ops.mixOpt(&k.glue, s, m.mixArgs(mlp_blocks, m.s.t, mlp_query, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows), loop_opt);
         }
@@ -374,7 +418,7 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
             try modelopt.run(&k.moe, s, lw.experts, .{ .gate = c.gate_cap, .up = c.up_cap }, m.s.normalized, h, m.s.route_pick, m.s.route_weights, rows, c.topk, m.s.moe_out, m.s.moe_scratch);
         }
         if (batch_conv) {
-            try ops.convOpt(&k.glue, s, .{
+            try ops.convP5(&k.glue, s, .{
                 .x = m.s.moe_out,
                 .state = m.convOfSlot(0, visit.cache_slot, 3),
                 .w = lw.mlp_conv,
@@ -387,7 +431,7 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
                 .c = @intCast(h),
                 .rows = @intCast(max_seg_rows),
                 .mode = 2,
-            }, ps.len, p3_opt);
+            }, ps.len, p3_opt, p5_opt);
         } else for (ps) |p| {
             m.slot = p.slot;
             try ops.convOpt(&k.glue, s, .{

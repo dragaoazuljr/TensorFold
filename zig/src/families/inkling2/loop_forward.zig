@@ -6,6 +6,7 @@ const ops = @import("ops.zig");
 const attention = @import("kernels.zig");
 const modelopt = @import("modelopt.zig");
 const loop_math = @import("loop_math_cuda.zig");
+const loop_w3 = @import("loop_w3_cuda.zig");
 const dspark = @import("dspark.zig");
 const loop_fitq = @import("loop_fitq.zig");
 const fitq_fuse = @import("loop_fitq_fuse.zig");
@@ -82,14 +83,30 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
                     g3.down[role] = ctl.down; g3.forget[role] = ctl.forget; g3.gain[role] = ctl.gain;
                     g3.zeta[role] = m.s.zeta + role * zs; g3.out[role] = if (role == 0) role0_out else m.s.raw + role * raw_stride;
                 }
-                if (p5_opt and h == 2304 and (rows <= 16 or (rows >= 32 and nq == 3)) and blocks.len + 1 <= 5 and (nq == 1 or nq == 3)) {
+                if (p5_opt and h == 2304 and (rows <= 16 or rows >= 32) and blocks.len + 1 <= 5 and (nq == 1 or nq == 3)) {
                     const j_stride: u64 = rows * 2 * h * 2;
-                    try loop_math.arJoinP5(&k.loop, s, .{
-                        .ar = m.arBlocks(blocks, partial, query, m.s.raw, nq, true, rows),
-                        .m = g3.m,
-                        .joined = .{ m.s.rel_table, m.s.rel_table + j_stride, m.s.rel_table + 2 * j_stride },
-                    }, 3);
-                    try loop_math.gateP5(&k.loop, s, g3, m.s.rel_table, m.s.router_done + 4, rows, 3, true);
+                    const joined = [3]u64{ m.s.rel_table, m.s.rel_table + j_stride, m.s.rel_table + 2 * j_stride };
+                    if (rows >= 32 and nq == 1) {
+                        try loop_w3.arJoinNq1(&k.loop.w3, s, m.arBlocks(blocks, partial, query, m.s.raw, 1, true, rows), g3.m, joined);
+                    } else {
+                        try loop_math.arJoinP5(&k.loop, s, .{ .ar = m.arBlocks(blocks, partial, query, m.s.raw, nq, true, rows), .m = g3.m, .joined = joined }, 3);
+                    }
+                    if (rows == 1 and p3_opt and m.fitq != null) if (fitq_fuse.attnMultiGroup(&m.fitq.?, visit.layer, h)) |g| {
+                        try loop_math.gateDownTc16Only(&k.loop, s, g3, m.s.rel_table, m.s.router_done + 4, 1, 3);
+                        const ro = fitq_fuse.multiRotOut(g);
+                        try loop_w3.gateUpRmsRot1u(&k.loop.w3, s, .{
+                            .base = .{
+                                .h = g3.h, .m = g3.m, .zeta = g3.zeta, .forget = g3.forget, .gain = g3.gain,
+                                .norm_w = lw.attn.norms, .norm_out = .{ m.s.normalized, m.s.normalized + norm_stride, m.s.normalized + 2 * norm_stride },
+                                .isign = ro.isign, .xq = ro.xq, .xamax = ro.xamax, .xsum = ro.xsum,
+                                .rows = 1, .c = @intCast(h), .ldq = ro.ldq, .is_multi = 1, .eps = c.eps,
+                            },
+                            .tmp_raw = .{ m.s.t, m.s.t + raw_stride, m.s.t + 2 * raw_stride },
+                            .done = m.s.router_done + 16,
+                        });
+                        attn_fed = .multi;
+                    };
+                    if (attn_fed == .none) try loop_math.gateP5(&k.loop, s, g3, m.s.rel_table, m.s.router_done + 4, rows, 3, true);
                 } else {
                     try loop_math.arP4(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, nq, true, rows), p3_opt, p4_opt);
                     if (p5_opt and h == 2304 and rows >= 32) {
@@ -103,10 +120,12 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
                         }
                     } else try loop_math.gate3(&k.loop, s, g3, rows);
                 }
-                var rn: loop_math.RmsNormArgs = .{ .c = @intCast(h), .eps = c.eps };
-                for (0..3) |role| { rn.in[role] = if (role == 0) role0_out else m.s.raw + role * raw_stride; rn.w[role] = lw.attn.norms[role]; rn.out[role] = m.s.normalized + role * norm_stride; }
-                if (p3_opt and m.fitq != null) attn_fed = try fitq_fuse.tryAttnRmsRot(&k.moe, &m.fitq.?, s, visit.layer, rn, rows, h, p4_opt);
-                if (attn_fed == .none) try loop_math.rmsNorm(&k.loop, s, rn, rows, 3);
+                if (attn_fed == .none) {
+                    var rn: loop_math.RmsNormArgs = .{ .c = @intCast(h), .eps = c.eps };
+                    for (0..3) |role| { rn.in[role] = if (role == 0) role0_out else m.s.raw + role * raw_stride; rn.w[role] = lw.attn.norms[role]; rn.out[role] = m.s.normalized + role * norm_stride; }
+                    if (p3_opt and m.fitq != null) attn_fed = try fitq_fuse.tryAttnRmsRot(&k.moe, &m.fitq.?, s, visit.layer, rn, rows, h, p4_opt);
+                    if (attn_fed == .none) try loop_math.rmsNorm(&k.loop, s, rn, rows, 3);
+                }
             } else {
                 if (nq == 3) {
                     try loop_math.ar(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, 3, true, rows));
@@ -137,7 +156,8 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
             try ops.rowdot(&k.glue, s, u_q, lw.attn.wr, m.s.rel_raw, rows, layer.heads.q * c.d_rel, h, true, false);
             try ops.rowdot(&k.glue, s, u_q, lw.attn.gate, m.s.gate, rows, q_width, h, true, false);
         }
-        const fuse_pkv = p3_opt and ((!record and rows == streams) or single_stream_win) and rows <= window_rows;
+        const g_i8 = m.kv_int8 and layer.kind == .global;
+        const fuse_pkv = p3_opt and (!g_i8 or (p4_opt and p5_opt and h == 2304)) and ((!record and rows == streams) or single_stream_win) and rows <= window_rows;
         const fuse_pkv_sink = p4_opt and fuse_pkv and h == 2304 and (p5_opt or rows == 1);
         if (!fuse_pkv_sink) {
             if (p5_opt and rows >= 64 and layer.heads.q <= 32 and h % 32 == 0) try ops.rowdotTcSmall(&k.glue, s, u_q, lw.attn.sink, m.s.sink, rows, layer.heads.q, h, true, 0)
@@ -186,7 +206,7 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
         }
         const stride = if (layer.kind == .global) global_stride else attention.slotsFor(geometry, m.context);
         const part_capacity = m.prompt_rows * layer.heads.q * (if (layer.kind == .global) global_cap_stride else stride);
-        const r: attention.Rows = .{ .rows = @intCast(rows), .heads = layer.heads.q, .kv_heads = layer.heads.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = m.s.segs, .tiles = m.s.tiles, .n_tiles = n_tiles, .last_pos = @intCast(max_pos), .streams = @intCast(streams), .max_seg_rows = @intCast(max_seg_rows) };
+        const r: attention.Rows = .{ .rows = @intCast(rows), .heads = layer.heads.q, .kv_heads = layer.heads.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = m.s.segs, .tiles = m.s.tiles, .n_tiles = n_tiles, .last_pos = @intCast(max_pos), .streams = @intCast(streams), .max_seg_rows = @intCast(max_seg_rows), .kv_i8 = g_i8 };
         const prep: attention.Prep = .{ .qk_clip = c.qk_clip, .rel_clip = c.rel_clip, .floor = @floatFromInt(c.log_floor), .alpha = c.log_alpha, .eps = c.eps };
         if (fuse_pkv or fuse_pkv_pf) {
             const pka: attention.PrepConvArgs = .{ .q_raw = m.s.q_raw, .k_raw = m.s.k_raw, .v_raw = m.s.v_raw, .rel_raw = m.s.rel_raw, .q_scale = lw.attn.q_scale, .rel_scale = lw.attn.rel_scale, .k_w = lw.attn.k_conv, .v_w = lw.attn.v_conv, .k_dyn = if (dynamic) m.s.k_dynamic else 0, .v_dyn = if (dynamic) m.s.v_dynamic else 0, .k_state = k_st, .v_state = v_st, .rpos = r.pos, .rseg = r.seg_of, .segs = r.segs, .conv_segs = csegs, .q_out = m.s.q_prepared, .rel_out = m.s.rel_prepared, .kc = cache.k, .vc = cache.v, .state_stride = cstride, .heads = @intCast(r.heads), .kv_heads = @intCast(r.kv_heads), .ring = @intCast(geometry.ring), .global = @intFromBool(geometry.tau), .qk_clip = prep.qk_clip, .rel_clip = prep.rel_clip, .floor_pos = prep.floor, .alpha = prep.alpha, .eps = prep.eps };
@@ -214,10 +234,10 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
             else try attention.prepConvKv(&k.attn, s, r, pka);
         } else try attention.prep(&k.attn, s, r, geometry, prep, .{ m.s.q_raw, m.s.k_conv, m.s.v_conv, m.s.rel_raw }, .{ lw.attn.q_scale, lw.attn.rel_scale }, m.s.q_prepared, m.s.rel_prepared, cache);
         const decode_global_ok = if (m.reserve_stride != 0) !m.reserve_decode_splitk else if (longctx_opt) max_pos < attention.global_sub else global_stride == 1;
-        const prompt_p5_ok = p5_opt and r.streams == 1 and (r.heads / r.kv_heads) >= 3 and ((geometry.window > 0 and loop_opt and r.rows >= 64) or (geometry.window == 0 and stride == 1 and !attention.split(r, stride, part_capacity)));
-        if (p5_opt and (rows == streams or single_stream_win) and rows <= window_rows and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
+        const prompt_p5_ok = p5_opt and r.streams == 1 and (r.heads / r.kv_heads) >= 3 and ((geometry.window > 0 and loop_opt and r.rows >= 64) or (geometry.window == 0 and !attention.split(r, stride, part_capacity) and (stride == 1 or r.rows >= 64)));
+        if (p5_opt and ((rows == streams and rows <= window_rows) or single_stream_win or (streams > 1 and max_seg_rows <= window_rows)) and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
             try attention.attendDecodeP5(&k.attn, s, r, geometry, m.s.q_prepared, cache, m.s.rel_prepared, lw.attn.rel_proj, m.s.sink, m.s.gate, m.s.attn_heads);
-        } else if (p3_opt and rows == streams and rows <= window_rows and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
+        } else if (!g_i8 and p3_opt and rows == streams and rows <= window_rows and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
             try attention.attendDecodeOpt(&k.attn, s, r, geometry, m.s.q_prepared, cache, m.s.rel_prepared, lw.attn.rel_proj, m.s.sink, m.s.gate, m.s.attn_heads, p4_opt);
         } else if (prompt_p5_ok) {
             try attention.attendPromptP5(&k.attn, s, r, geometry, m.s.q_prepared, cache, m.s.rel_prepared, lw.attn.rel_proj, m.s.sink, m.s.gate, m.s.attn_heads);
@@ -304,7 +324,27 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
                 }
                 const ctl = lw.controllers[3];
                 if (loop_opt) {
-                    if (p5_opt and h == 2304 and (rows <= 16 or rows >= 32)) {
+                    var mlp_rms_done = false;
+                    if (p5_opt and h == 2304 and rows == 1 and mlp_prejoined and fuse_rot) {
+                        var g1: loop_math.Gate3Args = .{ .c = @intCast(h), .eps = c.eps };
+                        g1.h[0] = m.s.raw; g1.m[0] = msg_base + 3 * raw_stride; g1.down[0] = ctl.down;
+                        g1.forget[0] = ctl.forget; g1.gain[0] = ctl.gain; g1.zeta[0] = m.s.zeta; g1.out[0] = m.s.raw;
+                        try loop_math.gateDownTc16Only(&k.loop, s, g1, m.s.rel_table, m.s.router_done + 4, 1, 1);
+                        const ex_l = m.w.fitq.?.layers[visit.layer].experts.layer;
+                        const xin = loop_fitq.moeInRows(ex_l, &m.fitq.?);
+                        try loop_w3.gateUpRmsRot1u(&k.loop.w3, s, .{
+                            .base = .{
+                                .h = g1.h, .m = g1.m, .zeta = g1.zeta, .forget = g1.forget, .gain = g1.gain,
+                                .norm_w = .{ lw.mlp_norm, 0, 0 }, .norm_out = .{ m.s.normalized, 0, 0 },
+                                .isign = .{ ex_l.gu.signs, 0, 0, 0 }, .xq = .{ xin.xq, 0, 0, 0 },
+                                .xamax = .{ xin.amax, 0, 0, 0 }, .xsum = .{ xin.sum, 0, 0, 0 },
+                                .rows = 1, .c = @intCast(h), .ldq = @intCast(xin.ldx), .is_multi = 0, .eps = c.eps,
+                            },
+                            .tmp_raw = .{ m.s.raw + raw_stride, 0, 0 },
+                            .done = m.s.router_done + 16,
+                        });
+                        mlp_rms_done = true;
+                    } else if (p5_opt and h == 2304 and (rows <= 16 or rows >= 32)) {
                         var g1: loop_math.Gate3Args = .{ .c = @intCast(h), .eps = c.eps };
                         g1.h[0] = m.s.raw; g1.m[0] = msg_base + 3 * raw_stride; g1.down[0] = ctl.down;
                         g1.forget[0] = ctl.forget; g1.gain[0] = ctl.gain; g1.zeta[0] = m.s.zeta; g1.out[0] = m.s.raw;
@@ -317,12 +357,14 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
                     } else if (rows >= 32 and h % 16 == 0) {
                         try loop_math.gateTc(&k.loop, s, m.s.raw, msg_base + 3 * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.rel_table, m.s.raw, rows, h, c.eps);
                     } else try loop_math.gate(&k.loop, s, m.s.raw, msg_base + 3 * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.raw, rows, h, c.eps);
-                    if (fuse_rot) {
-                        try fitq_fuse.runMlpRmsRot(&k.moe, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, s, m.s.raw, lw.mlp_norm, m.s.normalized, rows, h, c.eps, p3_opt, p4_opt);
-                    } else {
-                        var rn: loop_math.RmsNormArgs = .{ .c = @intCast(h), .eps = c.eps };
-                        rn.in[0] = m.s.raw; rn.w[0] = lw.mlp_norm; rn.out[0] = m.s.normalized;
-                        try loop_math.rmsNorm(&k.loop, s, rn, rows, 1);
+                    if (!mlp_rms_done) {
+                        if (fuse_rot) {
+                            try fitq_fuse.runMlpRmsRot(&k.moe, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, s, m.s.raw, lw.mlp_norm, m.s.normalized, rows, h, c.eps, p3_opt, p4_opt);
+                        } else {
+                            var rn: loop_math.RmsNormArgs = .{ .c = @intCast(h), .eps = c.eps };
+                            rn.in[0] = m.s.raw; rn.w[0] = lw.mlp_norm; rn.out[0] = m.s.normalized;
+                            try loop_math.rmsNorm(&k.loop, s, rn, rows, 1);
+                        }
                     }
                 } else {
                     try loop_math.gate(&k.loop, s, m.s.raw, msg_base + 3 * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.raw, rows, h, c.eps);

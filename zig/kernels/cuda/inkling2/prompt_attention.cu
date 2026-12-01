@@ -3,6 +3,7 @@
 #include <cuda_bf16.h>
 
 #include "common/qmm_frag.cuh"
+#include "kv_int8_p5.cuh"
 
 namespace ink2p {
 
@@ -66,7 +67,7 @@ __device__ __forceinline__ void loadTile(uint16_t* ks, uint16_t* vs, const uint1
 }
 
 // A block's prompt pairs (tile of kPairs pairs, key head, chunk); SLIDING handles 1024-window layers in 1 pass.
-template <bool SLIDING, bool FUSE_OUT>
+template <bool SLIDING, bool FUSE_OUT, bool KV_I8 = false>
 __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc,
                                            const uint16_t* __restrict__ vc, const uint16_t* __restrict__ tab,
                                            const Seg* __restrict__ segs, float* __restrict__ part_o,
@@ -127,10 +128,25 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
     const int v_row = lane & 15, v_pc = lane >> 4;
     const uint16_t* k16 = kc;
     const uint16_t* v16 = vc;
-    for (int st = 0; st < kStages - 1; ++st) {
-        if (st < n_tiles) loadTile(smem + st * kStage, smem + st * kStage + kTile, k16, v16, head_base, ring,
-                                   b_lo + st * kKeys, k_lo, k_hi);
-        else tf_common::cp_commit();
+    const uint8_t* kq = KV_I8 ? ink2kv8::qHeadPtr(kc, s.off, ring, kvh) : nullptr;
+    const uint16_t* ks_p = KV_I8 ? ink2kv8::sHeadPtr(kc, s.off, kv_heads, ring, kvh) : nullptr;
+    const uint8_t* vq = KV_I8 ? ink2kv8::qHeadPtr(vc, s.off, ring, kvh) : nullptr;
+    const uint16_t* vs_p = KV_I8 ? ink2kv8::sHeadPtr(vc, s.off, kv_heads, ring, kvh) : nullptr;
+    uint8_t* qst = reinterpret_cast<uint8_t*>(smem + kStage);
+    uint16_t* sst = reinterpret_cast<uint16_t*>(qst + 2 * 2 * kKeys * kDim);
+    constexpr int kQStage = 2 * kKeys * kDim;
+    if constexpr (KV_I8) {
+        if (n_tiles > 0) {
+            ink2kv8::cpRowsI8<kKeys, kThreads>(qst, sst, kq, ks_p, ring, b_lo, k_lo, k_hi);
+            ink2kv8::cpRowsI8<kKeys, kThreads>(qst + kKeys * kDim, sst + kKeys, vq, vs_p, ring, b_lo, k_lo, k_hi);
+            tf_common::cp_commit();
+        }
+    } else {
+        for (int st = 0; st < kStages - 1; ++st) {
+            if (st < n_tiles) loadTile(smem + st * kStage, smem + st * kStage + kTile, k16, v16, head_base, ring,
+                                       b_lo + st * kKeys, k_lo, k_hi);
+            else tf_common::cp_commit();
+        }
     }
     for (int it = 0; it < n_tiles; ++it) {
         const int kt = b_lo + it * kKeys;
@@ -140,16 +156,35 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
             m[0] = m[1] = -INFINITY;
             l[0] = l[1] = 0.0f;
         }
-        tf_common::cp_wait<kStages - 2>();
-        __syncthreads();  // tile `it` is in; every warp is past tile it-1, whose stage the next load takes
-        if (it + kStages - 1 < n_tiles) {
-            uint16_t* nx = smem + ((it + kStages - 1) % kStages) * kStage;
-            loadTile(nx, nx + kTile, k16, v16, head_base, ring, kt + (kStages - 1) * kKeys, k_lo, k_hi);
+        const uint16_t* ks;
+        const uint16_t* vs;
+        if constexpr (KV_I8) {
+            tf_common::cp_wait<0>();
+            __syncthreads();
+            if (it + 1 < n_tiles) {
+                const int nxt = (it + 1) & 1, nkt = kt + kKeys;
+                ink2kv8::cpRowsI8<kKeys, kThreads>(qst + nxt * kQStage, sst + nxt * (2 * kKeys), kq, ks_p, ring, nkt, k_lo, k_hi);
+                ink2kv8::cpRowsI8<kKeys, kThreads>(qst + nxt * kQStage + kKeys * kDim, sst + nxt * (2 * kKeys) + kKeys, vq, vs_p, ring, nkt, k_lo, k_hi);
+                tf_common::cp_commit();
+            }
+            const int cur = it & 1;
+            ink2kv8::unpackSwizI8<kKeys, kThreads>(smem, qst + cur * kQStage, sst + cur * (2 * kKeys), kt, k_lo, k_hi);
+            ink2kv8::unpackSwizI8<kKeys, kThreads>(smem + kTile, qst + cur * kQStage + kKeys * kDim, sst + cur * (2 * kKeys) + kKeys, kt, k_lo, k_hi);
+            __syncthreads();
+            ks = smem;
+            vs = smem + kTile;
         } else {
-            tf_common::cp_commit();
+            tf_common::cp_wait<kStages - 2>();
+            __syncthreads();  // tile `it` is in; every warp is past tile it-1, whose stage the next load takes
+            if (it + kStages - 1 < n_tiles) {
+                uint16_t* nx = smem + ((it + kStages - 1) % kStages) * kStage;
+                loadTile(nx, nx + kTile, k16, v16, head_base, ring, kt + (kStages - 1) * kKeys, k_lo, k_hi);
+            } else {
+                tf_common::cp_commit();
+            }
+            ks = smem + (it % kStages) * kStage;
+            vs = ks + kTile;
         }
-        const uint16_t* ks = smem + (it % kStages) * kStage;
-        const uint16_t* vs = ks + kTile;
         if (busy && kt <= w_last && (!SLIDING || kt + kKeys - 1 >= w_lo)) {  // a tile outside all of a warp's rows is a no-op
             float sc[8][4];
             for (int j = 0; j < 8; ++j) {
@@ -285,6 +320,8 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
 
 }  // namespace ink2p
 
+#include "prompt_attn_fast.cuh"
+
 #define TF_INK2_PROMPT_ARGS                                                                                       \
     const uint16_t *__restrict__ q, const uint16_t *__restrict__ kc, const uint16_t *__restrict__ vc,             \
         const uint16_t *__restrict__ tab, const ink2p::Seg *__restrict__ segs, float *__restrict__ part_o,      \
@@ -305,24 +342,39 @@ extern "C" __global__ void __launch_bounds__(ink2p::kThreads, 1) tf_ink2_attn_pr
     ink2p::promptTile<true, false>(q, kc, vc, tab, segs, part_o, part_ml, nullptr, nullptr, nullptr, heads, kv_heads, ring, window, 256, 0, 1, scale, smem);
 }
 
-// Single-chunk global prompt attention with reverse CTA scheduling and fused sink/gate epilogue.
-extern "C" __global__ void __launch_bounds__(ink2p::kThreads, 1) tf_ink2_attn_prompt_fused(
+// Single-chunk global prompt attention (4w, 32k, 48 KiB, 0-spill, occ86=2) with fused sink/gate epilogue.
+extern "C" __global__ void __launch_bounds__(128, 2) tf_ink2_attn_prompt_fused(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
     const uint16_t* __restrict__ tab, const ink2p::Seg* __restrict__ segs, const uint16_t* __restrict__ sink,
     const uint16_t* __restrict__ gate, uint16_t* __restrict__ out, int heads, int kv_heads, int ring, int chunk,
     float scale) {
     extern __shared__ __align__(16) uint16_t smem[];
-    ink2p::promptTile<false, true>(q, kc, vc, tab, segs, nullptr, nullptr, sink, gate, out, heads, kv_heads, ring, 0, chunk, 0, 1, scale, smem);
+    ink2p::promptTileFast<false, false>(q, kc, vc, tab, segs, sink, gate, out, heads, kv_heads, ring, 0, chunk, scale, smem);
 }
 
-// Sliding-window prompt attention with reverse CTA scheduling and fused sink/gate epilogue (no merge launch).
-extern "C" __global__ void __launch_bounds__(ink2p::kThreads, 1) tf_ink2_attn_prompt_sliding_fused(
+// Per-head symmetric INT8 global KV variants of prompt attention.
+extern "C" __global__ void __launch_bounds__(ink2p::kThreads, 1) tf_ink2_attn_prompt_i8(TF_INK2_PROMPT_ARGS) {
+    extern __shared__ __align__(16) uint16_t smem[];
+    ink2p::promptTile<false, false, true>(q, kc, vc, tab, segs, part_o, part_ml, nullptr, nullptr, nullptr, heads, kv_heads, ring, 0, chunk, c0, chunks, scale, smem);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2) tf_ink2_attn_prompt_fused_i8(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+    const uint16_t* __restrict__ tab, const ink2p::Seg* __restrict__ segs, const uint16_t* __restrict__ sink,
+    const uint16_t* __restrict__ gate, uint16_t* __restrict__ out, int heads, int kv_heads, int ring, int chunk,
+    float scale) {
+    extern __shared__ __align__(16) uint16_t smem[];
+    ink2p::promptTileFast<false, true>(q, kc, vc, tab, segs, sink, gate, out, heads, kv_heads, ring, 0, chunk, scale, smem);
+}
+
+// Sliding-window prompt attention (4w, 32k, 48 KiB, 0-spill, occ86=2) with fused sink/gate epilogue.
+extern "C" __global__ void __launch_bounds__(128, 2) tf_ink2_attn_prompt_sliding_fused(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
     const uint16_t* __restrict__ tab, const ink2p::Seg* __restrict__ segs, const uint16_t* __restrict__ sink,
     const uint16_t* __restrict__ gate, uint16_t* __restrict__ out, int heads, int kv_heads, int ring, int window,
     float scale) {
     extern __shared__ __align__(16) uint16_t smem[];
-    ink2p::promptTile<true, true>(q, kc, vc, tab, segs, nullptr, nullptr, sink, gate, out, heads, kv_heads, ring, window, 256, 0, 1, scale, smem);
+    ink2p::promptTileFast<true, false>(q, kc, vc, tab, segs, sink, gate, out, heads, kv_heads, ring, window, 256, scale, smem);
 }
 
 #include "prompt_attn_p5.cuh"

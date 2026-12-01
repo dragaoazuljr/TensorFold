@@ -103,7 +103,7 @@ pub const flags = [_]Flag{
     .{ .name = "--drafter-bits", .choices = &.{ "0", "4" }, .native = true },
     .{ .name = "--rope-yarn", .native = cuda_build },
     .{ .name = "--record", .path = true, .native = true },
-    .{ .name = "--kv-cache", .choices = &.{ "bf16", "fp8" }, .native = true },
+    .{ .name = "--kv-cache", .choices = &.{ "bf16", "fp8", "int8" }, .native = true },
     .{ .name = "--prompt-precision", .choices = &.{ "bf16", "int8" }, .native = true },
     .{ .name = "--mtp-drafts", .native = served("--mtp-drafts") },
     .{ .name = "--mtp-confidence", .native = served("--mtp-confidence") },
@@ -415,6 +415,18 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
 
 pub const parallel = @import("cli_parallel.zig").parallel;
 pub const parallelFixed = @import("cli_parallel.zig").parallelFixed;
+
+/// Refusal when `--kv-cache int8` is requested on a backend or model family that does not support int8 KV caches.
+pub fn kvInt8Refusal(backend: []const u8, model_type: []const u8, kv_cache: ?[]const u8) ?[]const u8 {
+    const fmt = kv_cache orelse return null;
+    if (!std.mem.eql(u8, fmt, "int8")) return null;
+    if (!std.mem.eql(u8, backend, "cuda"))
+        return "--kv-cache int8 keeps int8 caches on CUDA; this backend keeps bf16: serve without it";
+    if (!std.mem.eql(u8, model_type, "inkling2_loop"))
+        return "--kv-cache int8: this CUDA family does not support int8 attention caches; serve without it";
+    return null;
+}
+
 /// What a server asks of its engine, from its flags.
 pub fn request(a: Allocator, dir: []const u8, model_type: []const u8, args: Args) !api.Open {
     return @import("drama_cfg.zig").withGuidance(args.cfg, .{
@@ -432,7 +444,9 @@ pub fn request(a: Allocator, dir: []const u8, model_type: []const u8, args: Args
         .glp = try glp_startup.engine(a, dir, model_type, args.backend, args.glp),
         .rope_yarn = args.rope_yarn,
         .record = args.record,
-        .kv8 = std.mem.eql(u8, args.kv_cache, "fp8"),
+        .kv8 = std.mem.eql(u8, args.kv_cache orelse "bf16", "fp8"),
+        .kv_int8 = std.mem.eql(u8, args.kv_cache orelse "bf16", "int8"),
+        .kv_asked = args.kv_cache != null,
         .prompt_int8 = std.mem.eql(u8, args.prompt_precision, "int8"),
         .speed_up = args.speed_up,
         .prompt_cache_gib = if (args.confidential) 0 else args.prompt_cache_gib,

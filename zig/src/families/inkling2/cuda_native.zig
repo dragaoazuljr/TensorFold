@@ -33,10 +33,12 @@ pub const Options = struct {
     precision: ?enum { full } = null,
     room: ?Room = null,
     drafter: ?[]const u8 = null,
+    requested_lanes: u32 = 1,
     tp: usize = 1,
     rank: usize = 0,
     master: ?[]const u8 = null,
     master_port: u16 = 29551,
+    kv_int8: bool = false,
 };
 
 pub const Owned = struct {
@@ -124,17 +126,28 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     errdefer k.deinit();
     var stream = try cuda.Stream.init(ctx.d, true);
     errdefer stream.deinit();
+    const kv_i8 = o.kv_int8;
     if (ck.records != null) {
-        w.fitq = try @import("loop_fitq.zig").load(gpa, ctx.d, stream, &k.fitq.?.fitq, &ck, &c);
+        const kv_layout = try loop.CacheLayout.initWithOpts(&c.text, &p, @intCast(o.context), loop.max_prompt_rows, kv_i8);
+        const slot_alloc = engine.slotAllocs(&kv_layout, &w);
+        const lane_alloc = backend.laneAllocs(c.text.unpadded_vocab);
+        const per_stream = slot_alloc[0] + slot_alloc[1] + slot_alloc[2] + slot_alloc[3] + lane_alloc[0] + lane_alloc[1];
+        const streams_need = @as(usize, @max(o.requested_lanes, 1)) * per_stream;
+        const drafter_need: usize = if (o.drafter != null) 800 * 1024 * 1024 else 0;
+        const prefill_headroom = streams_need + drafter_need + (3500 * 1024 * 1024);
+        w.fitq = try @import("loop_fitq.zig").loadWithHeadroom(gpa, ctx.d, stream, &k.fitq.?.fitq, &ck, &c, prefill_headroom);
     }
     const fitq_target = ck.target;
     if (ck.unused() != 0) return error.UnusedCheckpointTensor;
     ck.release();
-    const total_vram: usize = if (ctx.memInfo()) |mi| mi.total else |_| 0;
+    const mem_info = ctx.memInfo() catch null;
+    const total_vram: usize = if (mem_info) |mi| mi.total else 0;
+    const free_budget: ?u64 = if (o.room) |r| r.read(r.ctx) else if (mem_info) |mi| (mi.free -| (1024 * 1024 * 1024)) else null;
     const env_rows = @import("sys").environment.read(u32, "TF_INKLING2_PROMPT_ROWS", 0) catch 0;
-    const chosen_rows = loop.selectPromptRows(total_vram, if (env_rows > 0) env_rows else null);
-    var m = try engine.Model.initWithRows(gpa, ctx.d, stream, &w, &k, o.context, chosen_rows);
+    const chosen_rows = loop.selectPromptRowsForBudgetOpts(&c.text, &p, @intCast(o.context), o.requested_lanes, o.drafter != null, total_vram, free_budget, if (env_rows > 0) env_rows else null, kv_i8);
+    var m = try engine.Model.initWithOpts(gpa, ctx.d, stream, &w, &k, o.context, chosen_rows, kv_i8);
     errdefer m.deinit();
+    if (kv_i8) std.log.info("inkling2: global KV INT8 enabled (context={d}, stream={d} MiB)", .{ o.context, backend.streamBytes(&m) / (1024 * 1024) });
     var be = try backend.Backend.init(gpa, ctx.d, &m, &k, stream);
     errdefer be.deinit();
     const out = try gpa.create(Owned);

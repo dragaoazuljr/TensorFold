@@ -176,6 +176,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (e == error.OutOfMemory) return e;
         return fail(problem);
     };
+    if (cli.kvInt8Refusal(backend, model_type, args.kv_cache)) |why| return fail(why);
     if (std.mem.eql(u8, model_type, "sensenova_loop") and std.mem.eql(u8, backend, "cuda")) {
         if (args.drafter) |name| if (!std.mem.eql(u8, name, "none")) return fail("--drafter: SenseNova Loop on CUDA supports plain decoding only");
         args.no_drafts = true;

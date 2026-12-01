@@ -101,6 +101,7 @@ test {
     _ = @import("cli.zig");
     _ = @import("cli_test.zig");
     _ = @import("cli_gpu_flags.zig");
+    _ = @import("cli_kv_cache_test.zig");
     _ = @import("cli_profile_test.zig");
     _ = @import("compact_at_cli_test.zig");
     _ = @import("toml_flat_test.zig");

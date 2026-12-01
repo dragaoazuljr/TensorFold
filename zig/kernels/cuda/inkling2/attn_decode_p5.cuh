@@ -49,7 +49,7 @@ struct PrepConvP5Args {
     int multi_row_stream;
 };
 
-template <bool UPDATE_STATE = true>
+template <bool UPDATE_STATE = true, bool KV_I8 = false>
 __device__ __forceinline__ void prepConvKvP5Body(const PrepConvP5Args& pa, int row, int y, int lane) {
     const PrepConvArgs& a = pa.base;
     const int pos = a.rpos[row];
@@ -158,15 +158,16 @@ __device__ __forceinline__ void prepConvKvP5Body(const PrepConvP5Args& pa, int r
         for (int i = 0; i < 4; ++i) x[i] *= r;
     }
     const Seg s = a.segs[seg_id];
-    uint16_t* dst = (key ? a.kc : a.vc) + s.off + (static_cast<size_t>(h) * a.ring + pos % a.ring) * kDim;
-    *reinterpret_cast<uint2*>(dst + lane * 4) = make_uint2(pack(tobf(x[0]), tobf(x[1])), pack(tobf(x[2]), tobf(x[3])));
+    if constexpr (KV_I8) {
+        ink2kv8::storeHeadI8(key ? a.kc : a.vc, s.off, a.kv_heads, a.ring, h, pos % a.ring, x, lane);
+    } else {
+        uint16_t* dst = (key ? a.kc : a.vc) + s.off + (static_cast<size_t>(h) * a.ring + pos % a.ring) * kDim;
+        *reinterpret_cast<uint2*>(dst + lane * 4) = make_uint2(pack(tobf(x[0]), tobf(x[1])), pack(tobf(x[2]), tobf(x[3])));
+    }
 }
 
-}  // namespace ink2p5a
-
-// Phase-5 fused multi-row prep_conv_kv (9 warps/CTA packed) + 288t uint4 sink rowdot (1..16r, <=96 CTAs).
-extern "C" __global__ void __launch_bounds__(288) tf_ink2_prep_conv_kv_sink_p5(const ink2p5a::PrepConvP5Args pa) {
-    using namespace ink2p5a;
+template <bool KV_I8>
+__device__ __forceinline__ void prepConvKvSinkP5Impl(const PrepConvP5Args& pa) {
     const int tid = static_cast<int>(threadIdx.x), by = static_cast<int>(blockIdx.y);
     const int n_pkv = pa.base.heads + 2 * pa.base.kv_heads;
     const int pkv_total = pa.rows * n_pkv;
@@ -176,7 +177,7 @@ extern "C" __global__ void __launch_bounds__(288) tf_ink2_prep_conv_kv_sink_p5(c
         if (task < pkv_total) {
             const int row = task / n_pkv;
             const int y = task - row * n_pkv;
-            prepConvKvP5Body(pa, row, y, tid & 31);
+            prepConvKvP5Body<true, KV_I8>(pa, row, y, tid & 31);
         }
         return;
     }
@@ -214,14 +215,13 @@ extern "C" __global__ void __launch_bounds__(288) tf_ink2_prep_conv_kv_sink_p5(c
     }
 }
 
-// Phase-5 decode/verify attention (rows x kv_heads, 128t): unified multi-stream and single-stream verify.
-extern "C" __global__ void __launch_bounds__(128) tf_ink2_attn_decode_p5(
+template <bool KV_I8>
+__device__ __forceinline__ void attnDecodeP5Impl(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
     const uint16_t* __restrict__ rel, const uint16_t* __restrict__ proj, const uint16_t* __restrict__ sink,
     const uint16_t* __restrict__ gate, const int* __restrict__ rpos, const int* __restrict__ rseg,
     const ink2::Seg* __restrict__ segs, uint16_t* __restrict__ out,
     int heads, int kv_heads, int ring, int window, int chunk, float scale) {
-    using namespace ink2p5a;
     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
     __shared__ float sh_rel[kDecMaxGrp][kRel];
@@ -280,11 +280,18 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_attn_decode_p5(
                 const int key = e >> 4, col = (e & 15) * 8;
                 const int kp = kt + key;
                 const bool ok_k = kp >= k_lo && kp <= k_hi;
-                const size_t at = head_base + (slot0 + (ok_k ? key : 0)) * kDim + col;
-                qmm_frag::cp16z(ks + key * kPad + col, kc + at, ok_k);
-                qmm_frag::cp16z(vs + key * kPad + col, vc + at, ok_k);
+                if constexpr (KV_I8) {
+                    *reinterpret_cast<uint4*>(ks + key * kPad + col) =
+                        ink2kv8::loadDeq8(kc, s.off, kv_heads, ring, kvh, slot0 + (ok_k ? key : 0), col, ok_k);
+                    *reinterpret_cast<uint4*>(vs + key * kPad + col) =
+                        ink2kv8::loadDeq8(vc, s.off, kv_heads, ring, kvh, slot0 + (ok_k ? key : 0), col, ok_k);
+                } else {
+                    const size_t at = head_base + (slot0 + (ok_k ? key : 0)) * kDim + col;
+                    qmm_frag::cp16z(ks + key * kPad + col, kc + at, ok_k);
+                    qmm_frag::cp16z(vs + key * kPad + col, vc + at, ok_k);
+                }
             }
-            qmm_frag::commit();
+            if constexpr (!KV_I8) qmm_frag::commit();
             const bool need_rel = (pos - (kt + n_live - 1)) < kExtent;
             if (need_rel) {
                 for (int e = tid; e < group * n_live; e += 128) {
@@ -301,7 +308,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_attn_decode_p5(
                     sh_tab[h][k_idx] = bv;
                 }
             }
-            qmm_frag::wait<0>();
+            if constexpr (!KV_I8) qmm_frag::wait<0>();
             __syncthreads();
             float sc[2][2];
             float mx_w = -INFINITY;
@@ -408,13 +415,12 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_attn_decode_p5(
     if (c_first < c_last && ok) decEmit4P5(O, M, L, sink, gate, out, prow, n_base, t);
 }
 
-// Phase-5 prefill fused conv_kv + prep: 8 rows/CTA (256t), single-stream rows >= 8, race-free state update in CTA 0.
-extern "C" __global__ void __launch_bounds__(256) tf_ink2_prep_conv_kv_pf_p5(const ink2p5a::PrepConvP5Args pa) {
-    using namespace ink2p5a;
+template <bool KV_I8>
+__device__ __forceinline__ void prepConvKvPfP5Impl(const PrepConvP5Args& pa) {
     const int warp = static_cast<int>(threadIdx.x) >> 5, lane = static_cast<int>(threadIdx.x) & 31;
     const int row = static_cast<int>(blockIdx.x) * 8 + warp;
     const int y = static_cast<int>(blockIdx.y);
-    if (row < pa.rows) prepConvKvP5Body<false>(pa, row, y, lane);
+    if (row < pa.rows) prepConvKvP5Body<false, KV_I8>(pa, row, y, lane);
     if (blockIdx.x == 0 && y >= pa.base.heads) {
         __syncthreads();
         if (warp == 0) {
@@ -432,4 +438,38 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_prep_conv_kv_pf_p5(con
             }
         }
     }
+}
+
+}  // namespace ink2p5a
+
+#define TF_INK2_DEC_P5_ARGS                                                                                        \
+    const uint16_t *__restrict__ q, const uint16_t *__restrict__ kc, const uint16_t *__restrict__ vc,              \
+        const uint16_t *__restrict__ rel, const uint16_t *__restrict__ proj, const uint16_t *__restrict__ sink,    \
+        const uint16_t *__restrict__ gate, const int *__restrict__ rpos, const int *__restrict__ rseg,             \
+        const ink2::Seg *__restrict__ segs, uint16_t *__restrict__ out, int heads, int kv_heads, int ring,         \
+        int window, int chunk, float scale
+#define TF_INK2_DEC_P5_PASS q, kc, vc, rel, proj, sink, gate, rpos, rseg, segs, out, heads, kv_heads, ring, window, chunk, scale
+
+extern "C" __global__ void __launch_bounds__(288) tf_ink2_prep_conv_kv_sink_p5(const ink2p5a::PrepConvP5Args pa) {
+    ink2p5a::prepConvKvSinkP5Impl<false>(pa);
+}
+
+extern "C" __global__ void __launch_bounds__(288) tf_ink2_prep_conv_kv_sink_p5_i8(const ink2p5a::PrepConvP5Args pa) {
+    ink2p5a::prepConvKvSinkP5Impl<true>(pa);
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_ink2_attn_decode_p5(TF_INK2_DEC_P5_ARGS) {
+    ink2p5a::attnDecodeP5Impl<false>(TF_INK2_DEC_P5_PASS);
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_ink2_attn_decode_p5_i8(TF_INK2_DEC_P5_ARGS) {
+    ink2p5a::attnDecodeP5Impl<true>(TF_INK2_DEC_P5_PASS);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_prep_conv_kv_pf_p5(const ink2p5a::PrepConvP5Args pa) {
+    ink2p5a::prepConvKvPfP5Impl<false>(pa);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_prep_conv_kv_pf_p5_i8(const ink2p5a::PrepConvP5Args pa) {
+    ink2p5a::prepConvKvPfP5Impl<true>(pa);
 }

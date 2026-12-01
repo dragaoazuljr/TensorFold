@@ -62,12 +62,13 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
     };
     try t.expectEqual(@as(usize, 208), @sizeOf(k.PrepConvArgs));
     const kern: k.Kernels = .{
-        .mod = .{ .d = &d, .handle = null }, .prep = fun.of(&d, 1), .prep_conv_kv = fun.of(&d, 1), .prep_conv_kv_sink = fun.of(&d, 1), .prep_conv_kv_sink_p5 = fun.of(&d, 1), .prep_conv_kv_pf_p5 = fun.of(&d, 1), .rel_table = fun.of(&d, 2),
+        .mod = .{ .d = &d, .handle = null }, .prep = fun.of(&d, 1), .prep_i8 = fun.of(&d, 1), .prep_conv_kv = fun.of(&d, 1), .prep_conv_kv_sink = fun.of(&d, 1), .prep_conv_kv_sink_p5 = fun.of(&d, 1), .prep_conv_kv_sink_p5_i8 = fun.of(&d, 1), .prep_conv_kv_pf_p5 = fun.of(&d, 1), .prep_conv_kv_pf_p5_i8 = fun.of(&d, 1), .prep_conv_kv_pf_w3 = fun.of(&d, 1), .prep_conv_kv_pf_w3_i8 = fun.of(&d, 1), .rel_table = fun.of(&d, 2),
         .rel_table_vec = fun.of(&d, 2), .rel_table_shared = fun.of(&d, 2), .rel_table_tc = fun.of(&d, 2),
-        .attn = fun.of(&d, 3), .merge = fun.of(&d, 4), .attn_fold = fun.of(&d, 3), .attn_decode = fun.of(&d, 3), .attn_decode_p4 = fun.of(&d, 3), .attn_decode_p5 = fun.of(&d, 3),
+        .attn = fun.of(&d, 3), .attn_i8 = fun.of(&d, 3), .merge = fun.of(&d, 4), .attn_fold = fun.of(&d, 3), .attn_fold_i8 = fun.of(&d, 3), .attn_decode = fun.of(&d, 3), .attn_decode_p4 = fun.of(&d, 3), .attn_decode_p5 = fun.of(&d, 3), .attn_decode_p5_i8 = fun.of(&d, 3),
         .attn_splitk_w4 = fun.of(&d, 5), .attn_splitk_w2 = fun.of(&d, 6), .attn_splitk_w1 = fun.of(&d, 7),
-        .pmod = .{ .d = &d, .handle = null }, .attn_prompt = fun.of(&d, 3), .attn_prompt_sliding = fun.of(&d, 3),
-        .attn_prompt_fused = fun.of(&d, 3), .attn_prompt_sliding_fused = fun.of(&d, 3), .attn_prompt_p5 = fun.of(&d, 3), .attn_prompt_sliding_p5 = fun.of(&d, 3),
+        .attn_splitk_w4_i8 = fun.of(&d, 5), .attn_splitk_w2_i8 = fun.of(&d, 6), .attn_splitk_w1_i8 = fun.of(&d, 7),
+        .pmod = .{ .d = &d, .handle = null }, .attn_prompt = fun.of(&d, 3), .attn_prompt_i8 = fun.of(&d, 3), .attn_prompt_sliding = fun.of(&d, 3),
+        .attn_prompt_fused = fun.of(&d, 3), .attn_prompt_fused_i8 = fun.of(&d, 3), .attn_prompt_sliding_fused = fun.of(&d, 3), .attn_prompt_p5 = fun.of(&d, 3), .attn_prompt_p5_i8 = fun.of(&d, 3), .attn_prompt_sliding_p5 = fun.of(&d, 3),
     };
     const s: cuda.Stream = .{ .d = &d, .handle = null };
     const r: k.Rows = .{ .rows = 1, .heads = 24, .kv_heads = 4, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 1, .last_pos = 1048575 };
