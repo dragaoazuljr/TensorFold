@@ -3,6 +3,18 @@ const std = @import("std");
 const config = @import("config.zig");
 const plan_ = @import("plan.zig");
 
+/// Maximum prompt chunk size (high-VRAM GPUs); compact size (<= 32 GiB GPUs) halves SWA rings and cuts scratch ~4x.
+pub const max_prompt_rows: u32 = 2048;
+pub const compact_prompt_rows: u32 = 512;
+pub const compact_vram_limit: usize = 32 * 1024 * 1024 * 1024;
+
+/// Choose prompt chunk rows from total device VRAM (<= 32 GiB -> 512, > 32 GiB -> 2048), honoring an explicit override.
+pub fn selectPromptRows(total_vram_bytes: usize, override: ?u32) u32 {
+    if (override) |r| if (r == 512 or r == 1024 or r == 2048) return r;
+    if (total_vram_bytes > 0 and total_vram_bytes <= compact_vram_limit) return compact_prompt_rows;
+    return max_prompt_rows;
+}
+
 pub fn validateLoad(c: *const config.Config, rank: usize, images: bool) !void {
     if (rank != 1) return error.Inkling2LoopOneRankOnly;
     if (images) return error.Inkling2LoopTextOnly;
@@ -24,14 +36,19 @@ pub const CacheLayout = struct {
     bytes: u64,
 
     pub fn init(c: *const config.Text, p: *const plan_.Plan, context: u32) !CacheLayout {
-        if (context == 0 or context > c.max_context or p.n_visits != c.visitCount()) return error.BadLoopCache;
+        return initWithRows(c, p, context, max_prompt_rows);
+    }
+
+    /// Build a stream's 48-visit KV and convolution layout for prompt passes of up to `max_rows` tokens.
+    pub fn initWithRows(c: *const config.Text, p: *const plan_.Plan, context: u32, max_rows: u32) !CacheLayout {
+        if (context == 0 or context > c.max_context or p.n_visits != c.visitCount() or max_rows == 0 or max_rows > max_prompt_rows) return error.BadLoopCache;
         var out: CacheLayout = undefined;
         out.n = p.n_visits;
         out.bytes = 0;
         const conv_values = 3 * (2 * @as(u64, c.local.kv * c.local.dim) + 2 * @as(u64, c.hidden));
         for (p.visits[0..p.n_visits], 0..) |visit, i| {
             const layer = p.layers[visit.layer];
-            const rows: u32 = @intCast(@min(2048, context));
+            const rows: u32 = @min(max_rows, context);
             const tokens = if (layer.kind == .global)
                 std.mem.alignForward(u32, context, 64)
             else
@@ -123,6 +140,13 @@ test "Mini has 48 independent KV and convolution slots and a whole-state snapsho
     try std.testing.expectEqual(@as(u64, 1_048_576 * 2 * 8 * 128 * 2), layout.at(5).kv_bytes);
     try std.testing.expectEqual(@as(u64, 34_866_888_704), layout.bytes);
     try std.testing.expectEqual(layout.bytes, snapshotBytes(&layout));
+    const compact = try CacheLayout.initWithRows(&c.text, &p, 1_048_576, compact_prompt_rows);
+    try std.testing.expectEqual(@as(u64, 1536 * 2 * 8 * 128 * 2), compact.at(0).kv_bytes);
+    try std.testing.expectEqual(@as(u64, 34_615_230_464), compact.bytes);
+    try std.testing.expectEqual(@as(u32, 512), selectPromptRows(24 * 1024 * 1024 * 1024, null));
+    try std.testing.expectEqual(@as(u32, 512), selectPromptRows(32 * 1024 * 1024 * 1024, null));
+    try std.testing.expectEqual(@as(u32, 2048), selectPromptRows(64 * 1024 * 1024 * 1024, null));
+    try std.testing.expectEqual(@as(u32, 1024), selectPromptRows(64 * 1024 * 1024 * 1024, 1024));
     try std.testing.expect((Admission{ .context = 8192 }).fits(8000, 192));
     try std.testing.expectEqual(@as(u64, 79_872), layout.at(0).conv_bytes);
 }

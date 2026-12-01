@@ -88,15 +88,54 @@ pub fn partialBytes(rows: usize, heads: u32, n_chunks: u32) usize {
     return rows * heads * n_chunks * (head_dim * 4 + 8);
 }
 
+pub const PrepConvArgs = extern struct {
+    q_raw: u64, k_raw: u64, v_raw: u64, rel_raw: u64, q_scale: u64, rel_scale: u64,
+    k_w: u64, v_w: u64, k_dyn: u64, v_dyn: u64, k_state: u64, v_state: u64,
+    rpos: u64, rseg: u64, segs: u64, conv_segs: u64, q_out: u64, rel_out: u64, kc: u64, vc: u64,
+    state_stride: i64, heads: i32, kv_heads: i32, ring: i32, global: i32,
+    qk_clip: f32, rel_clip: f32, floor_pos: f32, alpha: f32, eps: f32,
+};
+
+pub const PrepConvP5Args = extern struct {
+    base: PrepConvArgs,
+    k_state_in: u64,
+    v_state_in: u64,
+    k_hist: u64,
+    v_hist: u64,
+    sink_x: u64,
+    sink_w: u64,
+    sink_out: u64,
+    rows: i32,
+    multi_row_stream: i32,
+};
+
 pub const Kernels = struct {
     mod: cuda.Module,
     prep: cuda.Function,
+    prep_conv_kv: cuda.Function,
+    prep_conv_kv_sink: cuda.Function,
+    prep_conv_kv_sink_p5: cuda.Function,
+    prep_conv_kv_pf_p5: cuda.Function,
     rel_table: cuda.Function,
+    rel_table_vec: cuda.Function,
+    rel_table_shared: cuda.Function,
+    rel_table_tc: cuda.Function,
     attn: cuda.Function,
     attn_fold: cuda.Function,
+    attn_decode: cuda.Function,
+    attn_decode_p4: cuda.Function,
+    attn_decode_p5: cuda.Function,
+    attn_splitk_w4: cuda.Function,
+    attn_splitk_w2: cuda.Function,
+    attn_splitk_w1: cuda.Function,
     merge: cuda.Function,
     pmod: cuda.Module,
     attn_prompt: cuda.Function,
+    attn_prompt_sliding: cuda.Function,
+    attn_prompt_fused: cuda.Function,
+    attn_prompt_sliding_fused: cuda.Function,
+    attn_prompt_p5: cuda.Function,
+    attn_prompt_sliding_p5: cuda.Function,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -106,14 +145,42 @@ pub const Kernels = struct {
         errdefer pmod.unload();
         const attn_prompt = try pmod.function("tf_ink2_attn_prompt");
         try attn_prompt.allowDynamicShared(prompt_shared);
+        const attn_prompt_sliding = try pmod.function("tf_ink2_attn_prompt_sliding");
+        try attn_prompt_sliding.allowDynamicShared(prompt_shared);
+        const attn_prompt_fused = try pmod.function("tf_ink2_attn_prompt_fused");
+        try attn_prompt_fused.allowDynamicShared(prompt_shared);
+        const attn_prompt_sliding_fused = try pmod.function("tf_ink2_attn_prompt_sliding_fused");
+        try attn_prompt_sliding_fused.allowDynamicShared(prompt_shared);
+        const attn_prompt_p5 = try pmod.function("tf_ink2_attn_prompt_p5");
+        try attn_prompt_p5.allowDynamicShared(prompt_shared);
+        const attn_prompt_sliding_p5 = try pmod.function("tf_ink2_attn_prompt_sliding_p5");
+        try attn_prompt_sliding_p5.allowDynamicShared(prompt_shared);
         return .{
             .mod = mod,
             .pmod = pmod,
             .attn_prompt = attn_prompt,
+            .attn_prompt_sliding = attn_prompt_sliding,
+            .attn_prompt_fused = attn_prompt_fused,
+            .attn_prompt_sliding_fused = attn_prompt_sliding_fused,
+            .attn_prompt_p5 = attn_prompt_p5,
+            .attn_prompt_sliding_p5 = attn_prompt_sliding_p5,
             .prep = try mod.function("tf_ink2_prep"),
+            .prep_conv_kv = try mod.function("tf_ink2_prep_conv_kv"),
+            .prep_conv_kv_sink = try mod.function("tf_ink2_prep_conv_kv_sink"),
+            .prep_conv_kv_sink_p5 = try mod.function("tf_ink2_prep_conv_kv_sink_p5"),
+            .prep_conv_kv_pf_p5 = try mod.function("tf_ink2_prep_conv_kv_pf_p5"),
             .rel_table = try mod.function("tf_ink2_rel_table"),
+            .rel_table_vec = try mod.function("tf_ink2_rel_table_vec"),
+            .rel_table_shared = try mod.function("tf_ink2_rel_table_shared"),
+            .rel_table_tc = try mod.function("tf_ink2_rel_table_tc"),
             .attn = try mod.function("tf_ink2_attn"),
             .attn_fold = try mod.function("tf_ink2_attn_fold"),
+            .attn_decode = try mod.function("tf_ink2_attn_decode"),
+            .attn_decode_p4 = try mod.function("tf_ink2_attn_decode_p4"),
+            .attn_decode_p5 = try mod.function("tf_ink2_attn_decode_p5"),
+            .attn_splitk_w4 = try mod.function("tf_ink2_attn_splitk_w4"),
+            .attn_splitk_w2 = try mod.function("tf_ink2_attn_splitk_w2"),
+            .attn_splitk_w1 = try mod.function("tf_ink2_attn_splitk_w1"),
             .merge = try mod.function("tf_ink2_merge"),
         };
     }
@@ -140,6 +207,7 @@ pub const Rows = struct {
     n_tiles: u32,
     last_pos: u32, // the call's latest row position (a global layer's chunks run to it)
     streams: u32 = 1, // segments in `segs`: one stream's prompt rows take the prompt kernel
+    max_seg_rows: u32 = 0, // widest segment's rows (0 means `rows`)
 };
 
 fn int(x: anytype) c_int {
@@ -168,6 +236,48 @@ pub fn prep(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, raw: 
     try go(k.prep, s, .{ .x = r.rows, .y = r.heads + 2 * r.kv_heads }, 32, &a);
 }
 
+/// Fused K/V short causal conv + Q/K/V/rel prep for single-row-per-stream decode (bit-exact with convKv + prep).
+pub fn prepConvKv(k: *const Kernels, s: cuda.Stream, r: Rows, arg: PrepConvArgs) !void {
+    var a: cuda.Args = .{};
+    a.add(arg);
+    try go(k.prep_conv_kv, s, .{ .x = r.rows, .y = r.heads + 2 * r.kv_heads }, 32, &a);
+}
+
+/// Phase-4 fused prep_conv_kv + bit-exact 288t sink rowdot in 1 wave (rows=1, C=2304).
+pub fn prepConvKvSink(k: *const Kernels, s: cuda.Stream, r: Rows, arg: PrepConvArgs, sink_x: u64, sink_w: u64, sink_out: u64) !void {
+    var a: cuda.Args = .{};
+    a.add(arg);
+    for ([_]u64{ sink_x, sink_w, sink_out }) |v| a.add(v);
+    try go(k.prep_conv_kv_sink, s, .{ .x = r.rows, .y = 2 * r.heads + 2 * r.kv_heads }, 288, &a);
+}
+
+/// Phase-5 fused multi-row prep_conv_kv (9 warps/CTA packed, 1..16r) + 288t uint4 sink rowdot.
+pub fn prepConvKvSinkP5(k: *const Kernels, s: cuda.Stream, r: Rows, arg: PrepConvP5Args) !void {
+    var a: cuda.Args = .{};
+    a.add(arg);
+    const pkv_ctas = (r.rows * (r.heads + 2 * r.kv_heads) + 8) / 9;
+    try go(k.prep_conv_kv_sink_p5, s, .{ .x = 1, .y = pkv_ctas + r.heads }, 288, &a);
+}
+
+/// Phase-5 prefill fused conv_kv + prep: 8 rows/CTA (256t), single-stream rows >= 8, no k_conv/v_conv HBM traffic.
+pub fn prepConvKvPfP5(k: *const Kernels, s: cuda.Stream, r: Rows, arg: PrepConvP5Args) !void {
+    var a: cuda.Args = .{};
+    a.add(arg);
+    try go(k.prep_conv_kv_pf_p5, s, .{ .x = (r.rows + 7) / 8, .y = r.heads + 2 * r.kv_heads }, 256, &a);
+}
+
+/// Phase-5 prompt attention with fused on-the-fly TC rel_proj (skips rel_table launch and 4.6 GB tab HBM reads).
+pub fn attendPromptP5(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, q: u64, kv: Cache, rel: u64, proj: u64, sink: u64, gate: u64, out: u64) !void {
+    const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
+    var p: cuda.Args = .{};
+    for ([_]u64{ q, kv.k, kv.v, rel, proj, r.segs, sink, gate, out }) |v| p.add(v);
+    for ([_]u32{ r.heads, r.kv_heads, l.ring, if (l.window > 0) l.window else l.chunk }) |v| p.add(int(v));
+    p.add(scale);
+    const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
+    const f = if (l.window > 0) k.attn_prompt_sliding_p5 else k.attn_prompt_p5;
+    try goShared(f, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_threads, prompt_shared, &p);
+}
+
 /// The bias table of each (row, head): its rel vector against the layer's rel_logits_proj [16][1024].
 pub fn relTable(k: *const Kernels, s: cuda.Stream, r: Rows, rel: u64, proj: u64, tab: u64) !void {
     var a: cuda.Args = .{};
@@ -175,10 +285,98 @@ pub fn relTable(k: *const Kernels, s: cuda.Stream, r: Rows, rel: u64, proj: u64,
     try go(k.rel_table, s, .{ .x = r.rows * r.heads }, 256, &a);
 }
 
+/// Fast vectorized bias table: per-pair uint4 on decode (m <= 512), shared-proj uint4 on prefill (bit-exact).
+pub fn relTableFast(k: *const Kernels, s: cuda.Stream, r: Rows, rel: u64, proj: u64, tab: u64) !void {
+    return relTableOpt(k, s, r, rel, proj, tab, false);
+}
+
+pub fn relTableOpt(k: *const Kernels, s: cuda.Stream, r: Rows, rel: u64, proj: u64, tab: u64, use_tc: bool) !void {
+    const m = r.rows * r.heads;
+    var a: cuda.Args = .{};
+    for ([_]u64{ rel, proj, tab }) |v| a.add(v);
+    if (m <= 512) return go(k.rel_table_vec, s, .{ .x = m }, 128, &a);
+    a.add(int(m));
+    if (use_tc and r.rows >= 64) return go(k.rel_table_tc, s, .{ .x = (m + 31) / 32, .y = extent / 64 }, 128, &a);
+    try go(k.rel_table_shared, s, .{ .x = (m + 31) / 32, .y = extent / 256 }, 256, &a);
+}
+
+/// Fused single-row-per-stream decode attention: cooperative smem K/V + rel bias + MMA attn + sink/gate.
+pub fn attendDecode(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, q: u64, kv: Cache, rel: u64, proj: u64, sink: u64, gate: u64, out: u64) !void {
+    return attendDecodeOpt(k, s, r, l, q, kv, rel, proj, sink, gate, out, false);
+}
+
+pub fn attendDecodeOpt(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, q: u64, kv: Cache, rel: u64, proj: u64, sink: u64, gate: u64, out: u64, p4_opt: bool) !void {
+    const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
+    var a: cuda.Args = .{};
+    for ([_]u64{ q, kv.k, kv.v, rel, proj, sink, gate, r.segs, out }) |v| a.add(v);
+    for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window, l.chunk }) |v| a.add(int(v));
+    a.add(scale);
+    try go(if (p4_opt) k.attn_decode_p4 else k.attn_decode, s, .{ .x = r.rows, .y = r.kv_heads }, 128, &a);
+}
+
+/// Phase-5 decode/verify attention: handles both multi-stream (1u/8u/16u) and single-stream multi-row verify (1u t6).
+pub fn attendDecodeP5(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, q: u64, kv: Cache, rel: u64, proj: u64, sink: u64, gate: u64, out: u64) !void {
+    const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
+    var a: cuda.Args = .{};
+    for ([_]u64{ q, kv.k, kv.v, rel, proj, sink, gate, r.pos, r.seg_of, r.segs, out }) |v| a.add(v);
+    for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window, l.chunk }) |v| a.add(int(v));
+    a.add(scale);
+    try go(k.attn_decode_p5, s, .{ .x = r.rows, .y = r.kv_heads }, 128, &a);
+}
+
+/// Phase-3 attention dispatch: uses fused prompt kernels (no merge launch) when single-chunk prompt, else attendOpt.
+pub fn attendP3(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32, slots: usize, q: u64, kv: Cache, tab: u64, part_o: u64, part_ml: u64, sink: u64, gate: u64, out: u64, fast_sliding: bool, p3_opt: bool) !void {
+    return attendP3SplitK(k, s, r, l, stride, slots, q, kv, tab, part_o, part_ml, sink, gate, out, fast_sliding, p3_opt, false);
+}
+
+pub fn attendP3SplitK(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32, slots: usize, q: u64, kv: Cache, tab: u64, part_o: u64, part_ml: u64, sink: u64, gate: u64, out: u64, fast_sliding: bool, p3_opt: bool, fast_splitk: bool) !void {
+    if (p3_opt and r.streams == 1) {
+        if (slotsFor(l, r.last_pos + 1) > stride) return error.Inkling2Partials;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
+        if (l.window > 0 and fast_sliding and r.rows >= 64) {
+            var p: cuda.Args = .{};
+            for ([_]u64{ q, kv.k, kv.v, tab, r.segs, sink, gate, out }) |v| p.add(v);
+            for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window }) |v| p.add(int(v));
+            p.add(scale);
+            const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
+            return goShared(k.attn_prompt_sliding_fused, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_threads, prompt_shared, &p);
+        }
+        if (l.window == 0 and stride == 1 and !split(r, stride, slots)) {
+            var p: cuda.Args = .{};
+            for ([_]u64{ q, kv.k, kv.v, tab, r.segs, sink, gate, out }) |v| p.add(v);
+            for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk }) |v| p.add(int(v));
+            p.add(scale);
+            const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
+            return goShared(k.attn_prompt_fused, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_threads, prompt_shared, &p);
+        }
+    }
+    return attendOptSplitK(k, s, r, l, stride, slots, q, kv, tab, part_o, part_ml, sink, gate, out, fast_sliding, fast_splitk);
+}
+
 /// Attention into chunk partials (`stride` a row and head; a split call's sub-chunks), then the ordered merge.
 pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32, slots: usize, q: u64, kv: Cache, tab: u64, part_o: u64, part_ml: u64, sink: u64, gate: u64, out: u64) !void {
+    return attendOptSplitK(k, s, r, l, stride, slots, q, kv, tab, part_o, part_ml, sink, gate, out, false, false);
+}
+
+pub fn attendOpt(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32, slots: usize, q: u64, kv: Cache, tab: u64, part_o: u64, part_ml: u64, sink: u64, gate: u64, out: u64, fast_sliding: bool) !void {
+    return attendOptSplitK(k, s, r, l, stride, slots, q, kv, tab, part_o, part_ml, sink, gate, out, fast_sliding, false);
+}
+
+fn attendOptSplitK(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32, slots: usize, q: u64, kv: Cache, tab: u64, part_o: u64, part_ml: u64, sink: u64, gate: u64, out: u64, fast_sliding: bool, fast_splitk: bool) !void {
     if (slotsFor(l, r.last_pos + 1) > stride) return error.Inkling2Partials;
     const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
+    if (l.window > 0 and fast_sliding and r.streams == 1 and r.rows >= 64) {
+        var p: cuda.Args = .{};
+        for ([_]u64{ q, kv.k, kv.v, tab, r.segs, part_o, part_ml }) |v| p.add(v);
+        for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window }) |v| p.add(int(v));
+        p.add(scale);
+        const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
+        try goShared(k.attn_prompt_sliding, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_threads, prompt_shared, &p);
+        var b: cuda.Args = .{};
+        for ([_]u64{ part_o, part_ml, sink, gate, r.pos, out }) |v| b.add(v);
+        for ([_]u32{ r.heads, 0, r.last_pos + 1, 0, 1, 1 }) |v| b.add(int(v));
+        return go(k.merge, s, .{ .x = r.rows * r.heads }, head_dim, &b);
+    }
     var a: cuda.Args = .{};
     for ([_]u64{ q, kv.k, kv.v, tab, r.segs, r.tiles, part_o, part_ml }) |v| a.add(v);
     var slots_rh = stride; // partials a row and head
@@ -192,10 +390,19 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
         // every sub-chunk of `stride` chunks (past the rows return at once), so graphs replay by stride
         per = subs;
         slots_rh = stride * subs;
-        for ([_]u32{ r.heads, r.kv_heads, l.ring, 0, l.chunk, 0, slots_rh }) |v| a.add(int(v));
-        a.add(scale);
-        a.add(int(1));
-        try go(k.attn, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = slots_rh }, 128, &a);
+        if (fast_splitk) {
+            for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, slots_rh }) |v| a.add(int(v));
+            a.add(scale);
+            const seg_rows = if (r.max_seg_rows > 0) r.max_seg_rows else r.rows;
+            const max_pairs = seg_rows * (r.heads / r.kv_heads);
+            const fn_k = if (max_pairs <= 16) k.attn_splitk_w4 else if (max_pairs <= 32) k.attn_splitk_w2 else k.attn_splitk_w1;
+            try go(fn_k, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = slots_rh }, 128, &a);
+        } else {
+            for ([_]u32{ r.heads, r.kv_heads, l.ring, 0, l.chunk, 0, slots_rh }) |v| a.add(int(v));
+            a.add(scale);
+            a.add(int(1));
+            try go(k.attn, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = slots_rh }, 128, &a);
+        }
     } else if (r.streams == 1) { // one stream's rows: 128 pairs a block share each K/V tile, the fold's bits
         var p: cuda.Args = .{};
         for ([_]u64{ q, kv.k, kv.v, tab, r.segs, part_o, part_ml }) |v| p.add(v);
@@ -243,5 +450,6 @@ pub fn partialSlot(l: Layer, c: usize, pos: usize) ?usize {
 }
 
 test {
+    try std.testing.expectEqual(@as(usize, 272), @sizeOf(PrepConvP5Args));
     _ = @import("kernels_test.zig");
 }

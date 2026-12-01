@@ -201,7 +201,8 @@ pub const RouteRows = struct {
         a.add(@as(i32, @intCast(if (picks_ep != 0) ep_stride else 1)));
         a.add(@as(i32, @intCast(ep_local)));
         a.add(arrive);
-        const fn_ = g.fused_v2_fn;
+        const v2 = @import("fitq_moe_rules.zig").p5On();
+        const fn_ = if (v2) g.fused_v2_fn else g.fused_fn;
         try launch_.launch(fn_, .{ .grid = .{ .x = @intCast((rows + 7) / 8), .y = @intCast((e + 7) / 8), .z = 1 }, .block = .{ .x = 256 }, .shared = @intCast(fusedShared(rows, d)) }, s, &a);
     }
 };
