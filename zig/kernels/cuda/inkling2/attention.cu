@@ -57,11 +57,18 @@ __device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, cons
     const float tau = global ? 1.0f + alpha * logf(fmaxf(static_cast<float>(pos + 1) / floor_pos, 1.0f)) : 1.0f;
     float x[4];
     if (y < heads) {
-        const uint16_t* src = q_raw + (static_cast<size_t>(row) * heads + y) * kDim;
-        for (int i = 0; i < 4; ++i) x[i] = bf(src[lane * 4 + i]) * bf(q_scale[y * kDim + lane * 4 + i]);
+        const uint2 qv = __ldg(reinterpret_cast<const uint2*>(q_raw + (static_cast<size_t>(row) * heads + y) * kDim + lane * 4));
+        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(q_scale + y * kDim + lane * 4));
+        x[0] = bf(static_cast<uint16_t>(qv.x & 0xffffu)) * bf(static_cast<uint16_t>(sv.x & 0xffffu));
+        x[1] = bf(static_cast<uint16_t>(qv.x >> 16)) * bf(static_cast<uint16_t>(sv.x >> 16));
+        x[2] = bf(static_cast<uint16_t>(qv.y & 0xffffu)) * bf(static_cast<uint16_t>(sv.y & 0xffffu));
+        x[3] = bf(static_cast<uint16_t>(qv.y >> 16)) * bf(static_cast<uint16_t>(sv.y >> 16));
         clip(x, qk_clip);
-        uint16_t* dst = q_out + (static_cast<size_t>(row) * heads + y) * kDim;
-        for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = global ? tobf(bf(tobf(x[i])) * tau) : tobf(x[i]);
+        uint16_t qd[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) qd[i] = global ? tobf(bf(tobf(x[i])) * tau) : tobf(x[i]);
+        *reinterpret_cast<uint2*>(q_out + (static_cast<size_t>(row) * heads + y) * kDim + lane * 4) =
+            make_uint2(pack(qd[0], qd[1]), pack(qd[2], qd[3]));
         float r = lane < kRel ? bf(rel_raw[(static_cast<size_t>(row) * heads + y) * kRel + lane]) *
                                     bf(rel_scale[y * kRel + lane])
                               : 0.0f;
@@ -75,8 +82,11 @@ __device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, cons
     }
     const bool key = y < heads + kv_heads;
     const int h = key ? y - heads : y - heads - kv_heads;
-    const uint16_t* src = (key ? k_raw : v_raw) + (static_cast<size_t>(row) * kv_heads + h) * kDim;
-    for (int i = 0; i < 4; ++i) x[i] = bf(src[lane * 4 + i]);
+    const uint2 kv = __ldg(reinterpret_cast<const uint2*>((key ? k_raw : v_raw) + (static_cast<size_t>(row) * kv_heads + h) * kDim + lane * 4));
+    x[0] = bf(static_cast<uint16_t>(kv.x & 0xffffu));
+    x[1] = bf(static_cast<uint16_t>(kv.x >> 16));
+    x[2] = bf(static_cast<uint16_t>(kv.y & 0xffffu));
+    x[3] = bf(static_cast<uint16_t>(kv.y >> 16));
     if (key) {
         clip(x, qk_clip);
     } else {
@@ -85,7 +95,7 @@ __device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, cons
     }
     const Seg s = segs[rseg[row]];
     uint16_t* dst = (key ? kc : vc) + s.off + (static_cast<size_t>(h) * ring + pos % ring) * kDim;
-    for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = tobf(x[i]);
+    *reinterpret_cast<uint2*>(dst + lane * 4) = make_uint2(pack(tobf(x[0]), tobf(x[1])), pack(tobf(x[2]), tobf(x[3])));
 }
 
 }  // namespace ink2
@@ -118,6 +128,114 @@ extern "C" __global__ void tf_ink2_rel_table(const uint16_t* __restrict__ rel, c
         float acc = 0.0f;
         for (int j = 0; j < kRel; ++j) acc += r[j] * bf(proj[j * kExtent + d]);
         tab[rh * kExtent + d] = tobf(acc);
+    }
+}
+
+// Decode vectorized rel_table: 1 CTA per (row, head), 128t x 8 cols (uint4 stores), zero __syncthreads, bit-exact.
+extern "C" __global__ void __launch_bounds__(128) tf_ink2_rel_table_vec(const uint16_t* __restrict__ rel,
+                                                                        const uint16_t* __restrict__ proj,
+                                                                        uint16_t* __restrict__ tab) {
+    using namespace ink2;
+    const size_t rh = blockIdx.x;
+    const int d0 = threadIdx.x * 8;
+    float r[kRel];
+    const uint4* rp = reinterpret_cast<const uint4*>(rel + rh * kRel);
+    const uint4 r0 = __ldg(rp), r1 = __ldg(rp + 1);
+    const uint32_t rw[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
+#pragma unroll
+    for (int k = 0; k < 8; ++k) { r[2 * k] = bf(static_cast<uint16_t>(rw[k] & 0xffffu)); r[2 * k + 1] = bf(static_cast<uint16_t>(rw[k] >> 16)); }
+    float a[8] = {};
+#pragma unroll
+    for (int j = 0; j < kRel; ++j) {
+        const float rj = r[j];
+        const uint4 pv = __ldg(reinterpret_cast<const uint4*>(proj + static_cast<size_t>(j) * kExtent + d0));
+        const uint32_t pw[4] = {pv.x, pv.y, pv.z, pv.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            a[2 * k] += rj * bf(static_cast<uint16_t>(pw[k] & 0xffffu));
+            a[2 * k + 1] += rj * bf(static_cast<uint16_t>(pw[k] >> 16));
+        }
+    }
+    *reinterpret_cast<uint4*>(tab + rh * kExtent + d0) = make_uint4(
+        pack(tobf(a[0]), tobf(a[1])), pack(tobf(a[2]), tobf(a[3])),
+        pack(tobf(a[4]), tobf(a[5])), pack(tobf(a[6]), tobf(a[7])));
+}
+
+// Shared-proj vectorized rel_table: 32 (row, head) pairs share 16x256 proj tile; uint4 stores, exact tap order.
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_rel_table_shared(const uint16_t* __restrict__ rel,
+                                                                           const uint16_t* __restrict__ proj,
+                                                                           uint16_t* __restrict__ tab, int M) {
+    using namespace ink2;
+    __shared__ __align__(16) uint16_t sp[kRel][256];
+    __shared__ float sr[32][kRel];
+    const int tid = threadIdx.x, m0 = static_cast<int>(blockIdx.x) * 32, d0 = static_cast<int>(blockIdx.y) * 256;
+    for (int e = tid; e < 512; e += 256) {
+        const int j = e >> 5, c = (e & 31) * 8;
+        *reinterpret_cast<uint4*>(&sp[j][c]) = __ldg(reinterpret_cast<const uint4*>(proj + static_cast<size_t>(j) * kExtent + d0 + c));
+    }
+    for (int e = tid; e < 32 * kRel; e += 256) {
+        const int r = e >> 4, j = e & 15;
+        sr[r][j] = (m0 + r < M) ? bf(__ldg(rel + static_cast<size_t>(m0 + r) * kRel + j)) : 0.0f;
+    }
+    __syncthreads();
+    const int dc = (tid & 31) * 8, r_init = tid >> 5;
+    for (int r = r_init; r < 32 && m0 + r < M; r += 8) {
+        float a[8] = {};
+#pragma unroll
+        for (int j = 0; j < kRel; ++j) {
+            const float rj = sr[r][j];
+            const uint4 p8 = *reinterpret_cast<const uint4*>(&sp[j][dc]);
+            const uint32_t pw[4] = {p8.x, p8.y, p8.z, p8.w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                a[2 * k] += rj * bf(static_cast<uint16_t>(pw[k] & 0xffffu));
+                a[2 * k + 1] += rj * bf(static_cast<uint16_t>(pw[k] >> 16));
+            }
+        }
+        *reinterpret_cast<uint4*>(tab + static_cast<size_t>(m0 + r) * kExtent + d0 + dc) = make_uint4(
+            pack(tobf(a[0]), tobf(a[1])), pack(tobf(a[2]), tobf(a[3])),
+            pack(tobf(a[4]), tobf(a[5])), pack(tobf(a[6]), tobf(a[7])));
+    }
+}
+
+// Prefill rel_table: BF16 Tensor-Core GEMM [M, 16] @ [16, 1024] -> [M, 1024] BF16 (one K=16 mma step).
+extern "C" __global__ void __launch_bounds__(128) tf_ink2_rel_table_tc(const uint16_t* __restrict__ rel,
+                                                                       const uint16_t* __restrict__ proj,
+                                                                       uint16_t* __restrict__ tab, int M) {
+    using namespace ink2;
+    __shared__ __align__(16) uint16_t sr[32][24];
+    __shared__ __align__(16) uint16_t sp[64][24];
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, wr = w >> 1, wc = w & 1;
+    const int m0 = static_cast<int>(blockIdx.x) * 32, d0 = static_cast<int>(blockIdx.y) * 64;
+    if (tid < 64) {
+        const int r = tid >> 1, c = (tid & 1) * 8;
+        *reinterpret_cast<uint4*>(&sr[r][c]) = (m0 + r < M)
+            ? *reinterpret_cast<const uint4*>(rel + static_cast<size_t>(m0 + r) * kRel + c) : make_uint4(0u, 0u, 0u, 0u);
+    }
+    const int pj = tid >> 3, pc = (tid & 7) * 8;
+    const uint4 pv = *reinterpret_cast<const uint4*>(proj + static_cast<size_t>(pj) * kExtent + d0 + pc);
+    const uint16_t* pp = reinterpret_cast<const uint16_t*>(&pv);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) sp[pc + k][pj] = pp[k];
+    __syncthreads();
+    const uint32_t a[4] = {
+        *reinterpret_cast<const uint32_t*>(&sr[wr * 16 + g][2 * t]),
+        *reinterpret_cast<const uint32_t*>(&sr[wr * 16 + g + 8][2 * t]),
+        *reinterpret_cast<const uint32_t*>(&sr[wr * 16 + g][2 * t + 8]),
+        *reinterpret_cast<const uint32_t*>(&sr[wr * 16 + g + 8][2 * t + 8]),
+    };
+    float acc[4][4] = {};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int nr = wc * 32 + j * 8 + g;
+        qmm_frag::mma(acc[j], a, *reinterpret_cast<const uint32_t*>(&sp[nr][2 * t]),
+                      *reinterpret_cast<const uint32_t*>(&sp[nr][2 * t + 8]));
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col = d0 + wc * 32 + j * 8 + 2 * t, r0 = m0 + wr * 16 + g, r1 = r0 + 8;
+        if (r0 < M) *reinterpret_cast<uint32_t*>(tab + static_cast<size_t>(r0) * kExtent + col) = pack(tobf(acc[j][0]), tobf(acc[j][1]));
+        if (r1 < M) *reinterpret_cast<uint32_t*>(tab + static_cast<size_t>(r1) * kExtent + col) = pack(tobf(acc[j][2]), tobf(acc[j][3]));
     }
 }
 
@@ -381,3 +499,7 @@ extern "C" __global__ void tf_ink2_merge(const float* __restrict__ part_o, const
     const float gv = bf(gate[rh * kDim + d]);
     out[rh * kDim + d] = tobf(y * (1.0f / (1.0f + expf(-gv))));
 }
+
+#include "attn_decode.cuh"
+#include "attn_splitk.cuh"
+#include "attn_decode_p5.cuh"
