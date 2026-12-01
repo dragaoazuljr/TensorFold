@@ -134,7 +134,7 @@ pub fn probeWidths(rows: *[max_rows]usize) usize {
 }
 
 /// A drafting round's rows at most: a shared verify's (TF_FLASHNEXT_WINDOW_ROWS lowers it; 0: each alone).
-pub const round_rows: usize = 64;
+pub const round_rows: usize = 128;
 /// qmm.split_for(2560, 2560): fc_embedding and fc_hidden sum K in four slices, in order.
 pub const fc_sk: usize = 4;
 /// Head rows one launch takes at most (a prompt's rows go through in pieces).

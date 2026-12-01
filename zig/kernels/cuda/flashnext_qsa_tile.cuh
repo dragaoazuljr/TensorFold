@@ -1,4 +1,4 @@
-// fn_qsa_scores' sums without shuffles: warp_sum's tree in the thread, leaves bit-reversed, R rows a block (same bits).
+// fn_qsa_scores' sums without shuffles: warp_sum's tree in the thread, leaves bit-reversed, R rows a block (same
 namespace qsa_tile {
 constexpr int DI = 128;
 __device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
@@ -16,27 +16,41 @@ struct Stack {
     }
 };
 // PAGED: POOLED is the arena's slot in page 0, a block's row in its page (fn_attn's Pg): one lookup a thread.
-template <int R, int HI, bool PAGED>
+constexpr int staged_row = DI * 2 + 16;
+constexpr int staged_bytes = 256 * staged_row;
+template <int R, int HI, bool PAGED, bool STAGED = false>
 __device__ __forceinline__ void scores_body(const __nv_bfloat16* __restrict__ IQ,
                                             const __nv_bfloat16* __restrict__ POOLED, const int* __restrict__ POS0,
                                             float* __restrict__ SC, int NB, int RATIO, int TOP, int rows,
                                             const Pg& pg) {
+    static_assert(!(PAGED && STAGED), "staged rows are a window's");
+    extern __shared__ __align__(16) unsigned char staged[];
     __shared__ float4 qs[R][HI][DI / 4];
     const int r0 = blockIdx.x * R, b = blockIdx.y * 256 + threadIdx.x;
     const int pos0 = POS0[0];
     const int last = min(r0 + R, rows) - 1;
     const int cmax = (pos0 + last + 1) / RATIO;
     if (cmax <= TOP || blockIdx.y * 256 >= cmax) return;
+    if constexpr (STAGED) {
+        const int b0 = blockIdx.y * 256, have = min(256, cmax - b0);
+        for (int e = threadIdx.x; e < 256 * (DI * 2 / 16); e += blockDim.x) {
+            const int row = e / (DI * 2 / 16), v = e % (DI * 2 / 16);
+            qmm_frag::cp16z(staged + row * staged_row + 16 * v, POOLED + static_cast<long long>(b0 + row) * DI + 8 * v, row < have);
+        }
+        qmm_frag::commit();
+    }
     for (int e = threadIdx.x; e < R * HI * DI / 4; e += blockDim.x) {
         const int ri = e / (HI * DI / 4), rem = e % (HI * DI / 4), r = min(r0 + ri, rows - 1);
         const __nv_bfloat162* src = reinterpret_cast<const __nv_bfloat162*>(IQ + (static_cast<long long>(r) * HI * DI + rem * 4));
         const float2 a = __bfloat1622float2(src[0]), c = __bfloat1622float2(src[1]);
         reinterpret_cast<float4*>(qs)[e] = make_float4(a.x, a.y, c.x, c.y);
     }
+    if constexpr (STAGED) qmm_frag::wait<0>();
     __syncthreads();
     if (b >= cmax) return;
     Stack st[R][HI];
-    const __nv_bfloat16* kb = POOLED + (PAGED ? page_row(pg, b, pg.ptok / RATIO, DI) : static_cast<long long>(b) * DI);
+    const __nv_bfloat16* kb = STAGED ? reinterpret_cast<const __nv_bfloat16*>(staged + threadIdx.x * staged_row)
+                                     : POOLED + (PAGED ? page_row(pg, b, pg.ptok / RATIO, DI) : static_cast<long long>(b) * DI);
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
         float k[16][4];                                   // the 16 lanes l (bit 0 == half) a half's leaves read
@@ -85,3 +99,16 @@ __global__ void __launch_bounds__(256) scores(const __nv_bfloat16* __restrict__ 
     scores_body<R, HI, false>(IQ, POOLED, POS0, SC, NB, RATIO, TOP, rows, Pg{});
 }
 }  // namespace qsa_tile
+
+// scores<8, 4> for 1, 2 or 4 rows a block (decode rows), rows staged (qsa_tile::staged_bytes dynamic shared bytes)
+#define FN_QSA_SCORES_R(R)                                                                                              \
+    extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores_r##R(                                              \
+        const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED, const int* __restrict__ POS0, \
+        float* __restrict__ SC, int NB, int RATIO, int TOP, int rows) {                                               \
+        qsa_tile::scores_body<R, 4, false, true>(IQ, POOLED, POS0, SC, NB, RATIO, TOP, rows, Pg{});                    \
+    }
+FN_QSA_SCORES_R(1)
+FN_QSA_SCORES_R(2)
+FN_QSA_SCORES_R(4)
+#undef FN_QSA_SCORES_R
+
