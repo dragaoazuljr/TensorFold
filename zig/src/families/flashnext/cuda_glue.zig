@@ -269,6 +269,10 @@ pub const Glue = struct {
             // 8 rows (decode: 1, 2 or 4) and 256 blocks a CTA, every head, fn_qsa_scores' sums in its order (its bits)
             ints(&a, &.{ nb, wt.index_ratio, wt.index_top, rows });
             if (pg.pt != 0) a.add(pg);
+            if (g.bf16_hc_fast and fns_mod.qsaTcOn() and rows >= 16) {
+                const f_tc = if (pg.pt != 0) g.f.scores_tc_paged else g.f.scores_tc;
+                return go(f_tc, s, .{ cdiv(rows, 64), cdiv(blocks, 64), 1 }, 128, 0, &a);
+            }
             const t: u2 = if (pg.pt != 0) 3 else scoreTile(rows);
             const f = if (pg.pt != 0) g.f.scores_paged else g.f.scores_tile[t];
             return go(f, s, .{ cdiv(rows, @as(usize, 1) << t), cdiv(blocks, 256), 1 }, 256, if (t < 3) shapes.scores_staged else 0, &a);

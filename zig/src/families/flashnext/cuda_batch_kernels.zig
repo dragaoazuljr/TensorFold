@@ -61,6 +61,7 @@ pub const GdnB3 = struct {
     norm_h8: cuda.Function,
     chunk_gram_h8: cuda.Function,
     chunk_scan_v4: cuda.Function,
+    chunk_scan_kh_k2: cuda.Function,
 
     fn load(m: cuda.Module) !GdnB3 {
         const g: GdnB3 = .{
@@ -68,11 +69,14 @@ pub const GdnB3 = struct {
             .norm_h8 = try m.function("fn_gdn_norm_h8_opt"),
             .chunk_gram_h8 = try m.function("fn_gdn_chunk_gram_h8"),
             .chunk_scan_v4 = try m.function("fn_gdn_chunk_scan_v4_2w"),
+            .chunk_scan_kh_k2 = try m.function("fn_gdn_chunk_scan_khead_v8_k2"),
         };
         try g.chunk_gram_h8.allowDynamicShared(state.gdn_b3_gram_smem);
         try g.chunk_gram_h8.setAttribute(.preferred_shared_memory_carveout, 100);
         try g.chunk_scan_v4.allowDynamicShared(state.gdn_b3_v4_smem);
         try g.chunk_scan_v4.setAttribute(.preferred_shared_memory_carveout, 100);
+        try g.chunk_scan_kh_k2.allowDynamicShared(state.gdn_b3_kh_smem);
+        try g.chunk_scan_kh_k2.setAttribute(.preferred_shared_memory_carveout, 100);
         return g;
     }
 };

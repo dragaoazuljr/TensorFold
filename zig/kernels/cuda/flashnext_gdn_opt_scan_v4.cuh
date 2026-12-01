@@ -1,4 +1,4 @@
-// DeltaNet Stage 2 strict bit-exact chunk scan (v4_2w).
+// DeltaNet Stage 2 strict bit-exact chunk scan (v4_2w, selected when TF_FLASHNEXT_GDN_KHEAD=0).
 #pragma once
 namespace fn_gdn_opt {
 // Stage 2A: fn_gdn_chunk_scan_v4_2w (Grid=(24, 4)=96 CTAs, Block=64, SMEM=67,840 B)

@@ -21,6 +21,11 @@ pub const split_rows = 64;
 pub const prompt_pairs = 128;
 pub const prompt_threads = 256;
 pub const prompt_shared = 3 * 2 * tile_keys * head_dim * 2;
+/// TF_INKLING_PROMPT_FAST (default 1): 64-key fast-ex2 prompt attention (`0` uses standard exp2f 32-key fallback).
+pub fn promptFastOn() bool {
+    return @import("sys").environment.read(bool, "TF_INKLING_PROMPT_FAST", true) catch true;
+}
+
 /// Fast fused prompt attention (4 warps, 32/64 keys, <=48.25 KiB SMEM, 0-spill, occ86=2 on 99 KiB GPUs).
 pub const prompt_fast_pairs = 64;
 pub const prompt_fast_threads = 128;
@@ -174,10 +179,11 @@ pub const Kernels = struct {
         try attn_prompt_fused_i8.allowDynamicShared(prompt_fast_shared);
         const attn_prompt_sliding_fused = try pmod.function("tf_ink2_attn_prompt_sliding_fused");
         try attn_prompt_sliding_fused.allowDynamicShared(prompt_fast_shared);
-        const attn_prompt_p5 = try pmod.function("tf_ink2_attn_prompt_p5");
+        const fast_prompt = promptFastOn();
+        const attn_prompt_p5 = try pmod.function(if (fast_prompt) "tf_ink2_attn_prompt_w3" else "tf_ink2_attn_prompt_p5");
         try attn_prompt_p5.allowDynamicShared(prompt_fast_shared);
         try attn_prompt_p5.setAttribute(.preferred_shared_memory_carveout, 100);
-        const attn_prompt_p5_i8 = try pmod.function("tf_ink2_attn_prompt_p5_i8");
+        const attn_prompt_p5_i8 = try pmod.function(if (fast_prompt) "tf_ink2_attn_prompt_w3_i8" else "tf_ink2_attn_prompt_p5_i8");
         try attn_prompt_p5_i8.allowDynamicShared(prompt_w3_i8_shared);
         try attn_prompt_p5_i8.setAttribute(.preferred_shared_memory_carveout, 100);
         const attn_prompt_sliding_p5 = try pmod.function(if (fast_prompt) "tf_ink2_attn_prompt_sliding_w3" else "tf_ink2_attn_prompt_sliding_p5");

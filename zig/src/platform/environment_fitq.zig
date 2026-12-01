@@ -8,6 +8,9 @@ pub const rules = [_]env.Rule{
     .{ .name = "TF_INKLING2_PROMPT_ROWS", .scope = .cuda, .kind = .u32, .only = &.{ 512, 1024, 2048 }, .forms = "512, 1024 or 2048 (default auto: 512 on <= 32 GiB GPUs, 2048 above 32 GiB)" },
     .{ .name = "TF_DENSE_DECODE_GRAPH", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 disables CUDA step graphs in cuda_dense)" },
     .{ .name = "TF_DENSE_FAST_ATTN", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses legacy 8-segment chunk/merge decode attention in cuda_dense)" },
+    .{ .name = "TF_FLASHNEXT_QSA_TC", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses scalar bit-exact QSA indexer scores instead of BF16 tensor cores)" },
+    .{ .name = "TF_FLASHNEXT_GDN_KHEAD", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses strict bit-exact v4_2w GDN chunk scan instead of shared-K-head khead_v8_k2)" },
+    .{ .name = "TF_INKLING_PROMPT_FAST", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses standard exp2f 32-key prompt attention instead of 64-key fast-ex2 prompt attention)" },
 };
 
 pub const Case = @import("environment_valid_cases.zig").Case;
@@ -27,6 +30,12 @@ pub const valid = [_]Case{
     .{ .name = "TF_DENSE_DECODE_GRAPH", .raw = "1", .n = 1 },
     .{ .name = "TF_DENSE_FAST_ATTN", .raw = "0", .n = 0 },
     .{ .name = "TF_DENSE_FAST_ATTN", .raw = "1", .n = 1 },
+    .{ .name = "TF_FLASHNEXT_QSA_TC", .raw = "0", .n = 0 },
+    .{ .name = "TF_FLASHNEXT_QSA_TC", .raw = "1", .n = 1 },
+    .{ .name = "TF_FLASHNEXT_GDN_KHEAD", .raw = "0", .n = 0 },
+    .{ .name = "TF_FLASHNEXT_GDN_KHEAD", .raw = "1", .n = 1 },
+    .{ .name = "TF_INKLING_PROMPT_FAST", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING_PROMPT_FAST", .raw = "1", .n = 1 },
 };
 
 test "environment_fitq: all switches accept valid values and refuse invalid text" {

@@ -143,6 +143,9 @@ fn chain(self: anytype, g: *const Gdn, h: Heads, gq: u64, gk: u64, gv: u64, ggb:
             sa.add(ys);
             sa.add(cint(0));
             sa.add(cint(0));
+            if (glue_fns.gdnKheadOn()) {
+                return cuda.launch.launch(self.k.gdn_b3.chunk_scan_kh_k2, .{ .grid = .{ .x = h.nk, .y = 8 }, .block = .{ .x = 192 }, .shared = parts.gdn_b3_kh_smem }, self.stream, &sa);
+            }
             return cuda.launch.launch(self.k.gdn_b3.chunk_scan_v4, .{ .grid = .{ .x = h.nv, .y = 4 }, .block = .{ .x = 64 }, .shared = parts.gdn_b3_v4_smem }, self.stream, &sa);
         }
         // the chunked tensor-core form: 48 CTAs full (8 warps), 24x2 CTAs on _h8 (4 warps each, bit-identical)

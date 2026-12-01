@@ -430,3 +430,4 @@ extern "C" __global__ void __launch_bounds__(gdn_chunk::NTH / 2, 1) fn_gdn_chain
 
 #include "flashnext_gdn_opt_front.cuh"
 #include "flashnext_gdn_opt_scan_v4.cuh"
+#include "flashnext_gdn_opt_scan_kh.cuh"

@@ -378,3 +378,4 @@ extern "C" __global__ void __launch_bounds__(128, 2) tf_ink2_attn_prompt_sliding
 }
 
 #include "prompt_attn_p5.cuh"
+#include "prompt_attn_w3.cuh"

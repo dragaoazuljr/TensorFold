@@ -59,6 +59,8 @@ pub const Fns = struct {
     pool: cuda.Function,
     scores: cuda.Function,
     scores_tile: [4]cuda.Function, // 1, 2, 4 and 8 rows a CTA: the same sums a (row, block)
+    scores_tc: cuda.Function, // BF16 TC 64x64 QSA indexer scores (sm_80+, 32 KiB static SMEM)
+    scores_tc_paged: cuda.Function, // BF16 TC 64x64 QSA indexer scores through page table
     chunks: cuda.Function,
     chunks_ahead: cuda.Function,
     chunks_one: cuda.Function,
@@ -128,6 +130,16 @@ pub fn rows2On() bool {
     return true;
 }
 
+/// TF_FLASHNEXT_QSA_TC (default 1): BF16 tensor-core QSA indexer scores (`0` uses scalar bit-exact `qsa_tile::scores`).
+pub fn qsaTcOn() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_QSA_TC", true) catch true;
+}
+
+/// TF_FLASHNEXT_GDN_KHEAD (default 1): shared-K-head GDN chunk scan (`0` uses strict bit-exact `v4_2w`).
+pub fn gdnKheadOn() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_GDN_KHEAD", true) catch true;
+}
+
 
 pub fn loadFns(hc: *const cuda.Module, attn: *const cuda.Module) !Fns {
         return .{
@@ -182,6 +194,8 @@ pub fn loadFns(hc: *const cuda.Module, attn: *const cuda.Module) !Fns {
             .pool = try attn.function("fn_qsa_pool"),
             .scores = try attn.function("fn_qsa_scores"),
             .scores_tile = .{ try attn.function("fn_qsa_scores_r1"), try attn.function("fn_qsa_scores_r2"), try attn.function("fn_qsa_scores_r4"), try attn.function("_ZN8qsa_tile6scoresILi8ELi4EEEvPK13__nv_bfloat16S3_PKiPfiiii") },
+            .scores_tc = try attn.function("fn_qsa_scores_tc"),
+            .scores_tc_paged = try attn.function("fn_qsa_scores_tc_paged"),
             .chunks = try attn.function("fn_attn_chunks"),
             .chunks_ahead = try attn.function("fn_attn_chunks_ahead"),
             .chunks_one = try attn.function("fn_attn_chunks_one"),
