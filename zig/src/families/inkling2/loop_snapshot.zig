@@ -132,6 +132,7 @@ pub fn save(m: *const engine.Model, s: cuda.Stream, at: u32) !*Saved {
             device_used += bytes;
             copyState(m, s, saved, true) catch |err| {
                 device_used -|= bytes;
+                saved.buf.free();
                 return err;
             };
             std.log.info("inkling kv snapshot: device {d} MiB at {d} tokens ({d} MiB of the device cap left)", .{ bytes >> 20, at, (device_cap - device_used) >> 20 });
