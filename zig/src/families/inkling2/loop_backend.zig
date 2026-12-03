@@ -202,6 +202,7 @@ pub const Backend = struct {
             b.streams[i] = s;
         }
         const l = try b.laneOf(s);
+        if (b.m.kv_pool) |pool| pool.hold(b.m.slot);
         l.sampled = false;
         if (cuda.sample.ruleFor(s.sampling)) |r| {
             try b.upload(l.rule, std.mem.asBytes(&r));
@@ -509,6 +510,7 @@ pub const Backend = struct {
     fn release(ptr: *anyopaque, s: *lanes.Stream) void {
         const b = self(ptr);
         const i = b.slotOf(s) orelse return;
+        if (b.m.kv_pool) |pool| pool.unhold(i);
         if (b.lanes_[i]) |*l| l.rows.deinit(b.gpa);
         b.lanes_[i] = null;
         b.streams[i] = null;

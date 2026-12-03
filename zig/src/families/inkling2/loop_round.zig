@@ -85,6 +85,15 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
     if (!record and heads > window_rows * chains.len) return error.BadLoopRows;
     if (head0 + heads > rows) return error.BadLoopRows;
     const ps = parts[0..chains.len];
+    {
+        var live: [max_slots]usize = undefined;
+        var upto: [max_slots]u32 = undefined;
+        for (ps, 0..) |p, i| {
+            live[i] = p.slot;
+            upto[i] = @intCast(p.p0 + p.n);
+        }
+        try @import("loop_slots.zig").ensure(m, s, live[0..ps.len], upto[0..ps.len]);
+    }
     const keep = m.slot;
     defer m.slot = keep;
     const batch_n_tiles: usize = if (batch_attn) try attention.tiles(segs[0..chains.len], c.local.q / c.local.kv, &tiles) else 0;

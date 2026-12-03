@@ -5,6 +5,7 @@ const config = @import("config.zig");
 const ops = @import("ops.zig");
 const attention = @import("kernels.zig");
 const engine = @import("loop_engine.zig");
+const kv_pool = @import("kv_pool.zig");
 
 const Model = engine.Model;
 const Slot = engine.Slot;
@@ -45,22 +46,48 @@ pub fn addSlots(m: *Model, s: cuda.Stream, n: usize) !void {
     defer m.slot = keep;
     const sizes = engine.slotAllocs(&m.layout, m.w);
     if (n > 1 and m.slot_pool == null and m.n_slots <= 1) {
-        const stride = std.mem.alignForward(usize, sizes[0], 256);
-        var pool = try cuda.DeviceBuffer.alloc(m.d, n * stride);
-        errdefer pool.free();
-        var rhist = try cuda.DeviceBuffer.alloc(m.d, engine.roundHistBytes(m.w));
-        errdefer rhist.free();
-        m.graphs.clear();
-        m.round_hist = rhist;
-        errdefer m.round_hist = null;
-        if (m.n_slots == 1) {
-            if (m.slots[0].owned_cache) m.slots[0].cache.free();
-            m.slots[0].cache = .{ .d = m.d, .ptr = pool.ptr, .len = sizes[0] };
-            m.slots[0].owned_cache = false;
-            try initSlotSites(m, s, 0);
+        const opened = kv_pool.Pool.open(m.gpa, m.d, sizes[0], n, kv_pool.budgetFromEnv()) catch |err| blk: {
+            std.log.warn("inkling kv pool unavailable ({s}); reserving each slot in full", .{@errorName(err)});
+            break :blk null;
+        };
+        if (opened) |pool| {
+            errdefer {
+                pool.deinit();
+                m.gpa.destroy(pool);
+            }
+            var rhist = try cuda.DeviceBuffer.alloc(m.d, engine.roundHistBytes(m.w));
+            errdefer rhist.free();
+            m.graphs.clear();
+            m.round_hist = rhist;
+            errdefer m.round_hist = null;
+            if (m.n_slots == 1) {
+                if (m.slots[0].owned_cache) m.slots[0].cache.free();
+                m.slots[0].cache = .{ .d = m.d, .ptr = pool.va, .len = sizes[0], .borrowed = true };
+                m.slots[0].owned_cache = false;
+                try pool.mapFixed(s, &m.layout, &m.w.p, 0);
+                try initSlotSites(m, s, 0);
+            }
+            m.kv_pool = pool;
+            m.slot_pool = .{ .d = m.d, .ptr = pool.va, .len = pool.va_len, .borrowed = true };
+            m.slot_stride = pool.stride;
+        } else {
+            const stride = std.mem.alignForward(usize, sizes[0], 256);
+            var pool = try cuda.DeviceBuffer.alloc(m.d, n * stride);
+            errdefer pool.free();
+            var rhist = try cuda.DeviceBuffer.alloc(m.d, engine.roundHistBytes(m.w));
+            errdefer rhist.free();
+            m.graphs.clear();
+            m.round_hist = rhist;
+            errdefer m.round_hist = null;
+            if (m.n_slots == 1) {
+                if (m.slots[0].owned_cache) m.slots[0].cache.free();
+                m.slots[0].cache = .{ .d = m.d, .ptr = pool.ptr, .len = sizes[0] };
+                m.slots[0].owned_cache = false;
+                try initSlotSites(m, s, 0);
+            }
+            m.slot_pool = pool;
+            m.slot_stride = stride;
         }
-        m.slot_pool = pool;
-        m.slot_stride = stride;
     }
     while (m.n_slots < n) {
         const idx = m.n_slots;
@@ -70,8 +97,10 @@ pub fn addSlots(m: *Model, s: cuda.Stream, n: usize) !void {
                 errdefer sites.free();
                 var backup = try cuda.DeviceBuffer.alloc(m.d, sizes[2]);
                 errdefer backup.free();
-                const hist = try cuda.DeviceBuffer.alloc(m.d, sizes[3]);
-                break :blk Slot{ .cache = .{ .d = m.d, .ptr = pool.ptr + idx * m.slot_stride, .len = sizes[0] }, .sites = sites, .backup = backup, .hist = hist, .owned_cache = false };
+                var hist = try cuda.DeviceBuffer.alloc(m.d, sizes[3]);
+                errdefer hist.free();
+                if (m.kv_pool) |kp| try kp.mapFixed(s, &m.layout, &m.w.p, idx);
+                break :blk Slot{ .cache = .{ .d = m.d, .ptr = pool.ptr + idx * m.slot_stride, .len = sizes[0], .borrowed = m.kv_pool != null }, .sites = sites, .backup = backup, .hist = hist, .owned_cache = false };
             }
             break :blk try m.newSlot();
         } else try m.newSlot();
@@ -139,4 +168,12 @@ pub fn prepareBatchInputs(m: *const Model, s: cuda.Stream, batch: []const BatchS
     const n_tiles = try attention.tiles(segs[0..batch.len], c.local.q / c.local.kv, &tiles_buf);
     try m.upload(s, m.s.tiles, std.mem.sliceAsBytes(tiles_buf[0..n_tiles]));
     return @intCast(n_tiles);
+}
+
+/// Map the global rows these slots are about to read, parking a slot that is not in the call when the budget is full.
+pub fn ensure(m: *Model, s: cuda.Stream, slots: []const usize, upto: []const u32) !void {
+    const pool = m.kv_pool orelse return;
+    const before = pool.parks;
+    try pool.touch(s, &m.layout, &m.w.p, m.kv_int8, slots, upto);
+    if (pool.parks != before) m.graphs.clear();
 }

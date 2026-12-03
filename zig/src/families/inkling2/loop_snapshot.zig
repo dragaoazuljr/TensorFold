@@ -2,6 +2,7 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const engine = @import("loop_engine.zig");
+const kv_pool = @import("kv_pool.zig");
 
 pub const Saved = struct {
     at: u32,
@@ -10,6 +11,7 @@ pub const Saved = struct {
     hidden: u32,
     kv_int8: bool = false,
     buf: cuda.DeviceBuffer,
+    host: ?[]u8 = null,
 };
 
 /// Compact bytes for all valid K/V rows and every convolution state of all 48 visits.
@@ -46,9 +48,7 @@ fn copyState(m: *const engine.Model, s: cuda.Stream, saved: *const Saved, out: b
                 const row = pos % geometry.ring;
                 const n = @min(at - pos, geometry.ring - row);
                 const dev = base + row * rb;
-                const src = if (out) dev else saved.buf.ptr + off;
-                const dst = if (out) saved.buf.ptr + off else dev;
-                try m.copy(s, dst, src, n * rb);
+                try xfer(m, s, dev, saved, off, n * rb, out);
                 off += n * rb;
                 pos += n;
             }
@@ -59,9 +59,7 @@ fn copyState(m: *const engine.Model, s: cuda.Stream, saved: *const Saved, out: b
                     const row = spos % geometry.ring;
                     const n = @min(at - spos, geometry.ring - row);
                     const dev = sbase + row * 2;
-                    const src = if (out) dev else saved.buf.ptr + off;
-                    const dst = if (out) saved.buf.ptr + off else dev;
-                    try m.copy(s, dst, src, n * 2);
+                    try xfer(m, s, dev, saved, off, n * 2, out);
                     off += n * 2;
                     spos += n;
                 }
@@ -70,7 +68,20 @@ fn copyState(m: *const engine.Model, s: cuda.Stream, saved: *const Saved, out: b
     }
     const conv = m.slotBase() + m.layout.at(0).conv_offset;
     const bytes = m.layout.bytes - m.layout.at(0).conv_offset;
-    try m.copy(s, if (out) saved.buf.ptr + off else conv, if (out) conv else saved.buf.ptr + off, bytes);
+    try xfer(m, s, conv, saved, off, bytes, out);
+}
+
+fn xfer(m: *const engine.Model, s: cuda.Stream, dev: u64, saved: *const Saved, off: usize, n: usize, out: bool) !void {
+    if (n == 0) return;
+    if (saved.host) |h| {
+        if (out) {
+            try m.d.check(m.d.api.cuMemcpyDtoHAsync_v2(h[off..].ptr, dev, n, s.handle), "cuMemcpyDtoHAsync");
+        } else {
+            try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(dev, h[off..].ptr, n, s.handle), "cuMemcpyHtoDAsync");
+        }
+        return;
+    }
+    try m.copy(s, if (out) saved.buf.ptr + off else dev, if (out) dev else saved.buf.ptr + off, n);
 }
 
 pub fn save(m: *const engine.Model, s: cuda.Stream, at: u32) !*Saved {
@@ -79,7 +90,17 @@ pub fn save(m: *const engine.Model, s: cuda.Stream, at: u32) !*Saved {
     const saved = try gpa.create(Saved);
     errdefer gpa.destroy(saved);
     const lp = m.w.c.text.loop.?;
-    saved.* = .{ .at = at, .visits = m.w.p.n_visits, .passes = lp.passes, .hidden = m.w.c.text.hidden, .kv_int8 = m.kv_int8, .buf = try cuda.DeviceBuffer.alloc(m.d, @intCast(@max(snapshotBytes(m, at), 256))) };
+    const bytes: usize = @intCast(@max(snapshotBytes(m, at), 256));
+    if (kv_pool.hostSnapshots()) {
+        const host = m.gpa.alloc(u8, bytes) catch return error.OutOfMemory;
+        errdefer m.gpa.free(host);
+        saved.* = .{ .at = at, .visits = m.w.p.n_visits, .passes = lp.passes, .hidden = m.w.c.text.hidden, .kv_int8 = m.kv_int8, .buf = .{ .d = m.d, .ptr = 0, .len = 0, .borrowed = true }, .host = host };
+        try copyState(m, s, saved, true);
+        try s.synchronize();
+        std.log.info("inkling kv snapshot: host {d} MiB at {d} tokens", .{ bytes >> 20, at });
+        return saved;
+    }
+    saved.* = .{ .at = at, .visits = m.w.p.n_visits, .passes = lp.passes, .hidden = m.w.c.text.hidden, .kv_int8 = m.kv_int8, .buf = try cuda.DeviceBuffer.alloc(m.d, bytes) };
     errdefer saved.buf.free();
     try copyState(m, s, saved, true);
     return saved;
@@ -89,12 +110,13 @@ pub fn restore(m: *const engine.Model, s: cuda.Stream, saved: *const Saved) !voi
     const lp = m.w.c.text.loop.?;
     if (saved.visits != m.w.p.n_visits or saved.passes != lp.passes or saved.hidden != m.w.c.text.hidden or saved.kv_int8 != m.kv_int8)
         return error.StateOfAnotherModel;
-    if (saved.at == 0 or saved.at > m.context or saved.buf.len < snapshotBytes(m, saved.at)) return error.BadLoopSnapshot;
+    const held: usize = if (saved.host) |h| h.len else saved.buf.len;
+    if (saved.at == 0 or saved.at > m.context or held < snapshotBytes(m, saved.at)) return error.BadLoopSnapshot;
     try copyState(m, s, saved, false);
 }
 
 pub fn drop(m: *const engine.Model, s: cuda.Stream, saved: *Saved) void {
     s.synchronize() catch {};
-    saved.buf.free();
+    if (saved.host) |h| m.gpa.free(h) else saved.buf.free();
     m.gpa.destroy(saved);
 }

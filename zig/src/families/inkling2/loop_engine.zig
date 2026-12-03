@@ -16,6 +16,7 @@ const loop_fitq = @import("loop_fitq.zig");
 const fitq_fuse = @import("loop_fitq_fuse.zig");
 const loop_snapshot = @import("loop_snapshot.zig");
 const loop_slots = @import("loop_slots.zig");
+const kv_pool = @import("kv_pool.zig");
 
 const GraphKind = enum(u64) { decode = 1, window = 2, batch = 3 };
 
@@ -169,6 +170,7 @@ pub const Model = struct {
     layout: loop.CacheLayout,
     slots: [max_slots]Slot = undefined,
     slot_pool: ?cuda.DeviceBuffer = null,
+    kv_pool: ?*kv_pool.Pool = null,
     round_hist: ?cuda.DeviceBuffer = null,
     slot_stride: usize = 0,
     n_slots: usize = 0,
@@ -422,6 +424,10 @@ pub const Model = struct {
             if (slot.owned_cache) slot.cache.free();
         }
         if (m.round_hist) |*rh| rh.free();
+        if (m.kv_pool) |pool| {
+            pool.deinit();
+            m.gpa.destroy(pool);
+        }
         if (m.slot_pool) |*pool| pool.free();
         m.* = undefined;
     }
@@ -461,6 +467,7 @@ pub const Model = struct {
         if (rows == 0 or rows > m.prompt_rows or p0 + rows > m.context or (!record and heads > window_rows) or head0 + heads > rows) return error.BadLoopRows;
         if (record and rows > window_rows) return error.WindowTooWide;
         for (tokens) |token| if (token >= c.vocab) return error.InvalidToken;
+        try loop_slots.ensure(m, s, &.{m.slot}, &.{@intCast(p0 + rows)});
         const loop_opt = loopOptOn();
         const longctx_opt = loop_opt and longctxOptOn();
         const hoist_tiles = loop_opt and (c.global.q / c.global.kv) == (c.local.q / c.local.kv);
@@ -518,6 +525,13 @@ pub const Model = struct {
             n_tiles += attention.tileCount(bs.tokens.len, group);
         }
         if (rows > window_rows) return error.WindowTooWide;
+        var live: [max_slots]usize = undefined;
+        var upto: [max_slots]u32 = undefined;
+        for (batch, 0..) |bs, i| {
+            live[i] = bs.slot;
+            upto[i] = @intCast(bs.p0 + bs.tokens.len);
+        }
+        try loop_slots.ensure(m, s, live[0..batch.len], upto[0..batch.len]);
         const loop_opt = loopOptOn();
         const longctx_opt = loop_opt and longctxOptOn();
         const global_geom = attention.Layer.global(@intCast(m.context));
@@ -551,7 +565,10 @@ pub const Model = struct {
     pub const Saved = loop_snapshot.Saved;
     pub fn snapshotBytes(m: *const Model, at: usize) u64 { return loop_snapshot.snapshotBytes(m, at); }
     pub fn save(m: *const Model, s: cuda.Stream, at: u32) !*Saved { return loop_snapshot.save(m, s, at); }
-    pub fn restore(m: *const Model, s: cuda.Stream, saved: *const Saved) !void { return loop_snapshot.restore(m, s, saved); }
+    pub fn restore(m: *Model, s: cuda.Stream, saved: *const Saved) !void {
+        try loop_slots.ensure(m, s, &.{m.slot}, &.{saved.at});
+        return loop_snapshot.restore(m, s, saved);
+    }
     pub fn drop(m: *const Model, s: cuda.Stream, saved: *Saved) void { loop_snapshot.drop(m, s, saved); }
 };
 
