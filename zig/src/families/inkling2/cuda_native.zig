@@ -218,6 +218,14 @@ pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, ptr: *anyopaque, dir: []c
     return .{ .drafter = d.drafter(), .ctx = d, .close = closeDrafter, .reserve = reserveDrafter };
 }
 
+pub fn promptRamBytes() ?u64 {
+    return @import("loop_snapshot.zig").promptRamBytes();
+}
+
+pub fn setPromptBudgets(device_bytes: u64, total_bytes: u64) void {
+    @import("loop_snapshot.zig").setPromptBudgets(device_bytes, total_bytes);
+}
+
 pub fn snap_bytes(ptr: *anyopaque, at: u32) u64 {
     return own(ptr).model.snapshotBytes(at);
 }

@@ -417,7 +417,10 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
         const copies: pc.Snapshots = .{ .ptr = loaded.target, .vtable = &snaps.Snaps(F, image).vtable };
         var rules = snaps.passRules(F, @import("cuda_startup.zig").rows(F, loaded));
         if (o.tp != 1) rules.warm = .off; // no warm passes across ranks: the cache keeps as without warm turns
-        store.* = pc.Store.init(gpa, copies, rules, if (@hasDecl(F, "snap_slots")) cache else try snaps.cacheBudget(F, loaded.target, cache));
+        const device_cache: u64 = if (@hasDecl(F, "snap_slots")) cache else try snaps.cacheBudget(F, loaded.target, cache);
+        const store_budget: u64 = if (@hasDecl(F, "promptRamBytes")) if (F.promptRamBytes()) |ram| @max(device_cache, ram) else device_cache else device_cache;
+        if (@hasDecl(F, "setPromptBudgets") and store_budget != device_cache) F.setPromptBudgets(device_cache, store_budget);
+        store.* = pc.Store.init(gpa, copies, rules, store_budget);
         errdefer {
             const disk = store.disk;
             store.deinit();
